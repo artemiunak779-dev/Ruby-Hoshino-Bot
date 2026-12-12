@@ -3,10 +3,11 @@ import time
 import random
 from collections import defaultdict, deque
 from datetime import timedelta
-
 import discord
 from discord import app_commands
 from discord.ext import commands
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 # Ruby Hoshino Bot
 # Put DISCORD_TOKEN in Replit Secrets. Never paste the token into this file.
@@ -424,5 +425,22 @@ async def unmute(
             "и положение моей роли.", ephemeral=True
         )
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Ruby Hoshino Bot is alive!")
 
+    def log_message(self, format, *args):
+        pass
+
+
+def run_health_server():
+    from http.server import ThreadingHTTPServer
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
+Thread(target=run_health_server, daemon=True).start()
 bot.run(TOKEN)
