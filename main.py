@@ -443,4 +443,30 @@ def run_health_server():
 
 
 Thread(target=run_health_server, daemon=True).start()
+@bot.tree.command(name="clear", description="Очистить сообщения в канале")
+@app_commands.checks.has_permissions(manage_messages=True)
+@app_commands.describe(amount="Количество сообщений для удаления (1–100)")
+async def clear(
+    interaction: discord.Interaction,
+    amount: app_commands.Range[int, 1, 100]
+):
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        deleted = await interaction.channel.purge(
+            limit=amount,
+            reason=f"Очистка модератором {interaction.user}"
+        )
+
+        await interaction.followup.send(
+            f"🧹 Ruby удалила **{len(deleted)}** сообщений!",
+            ephemeral=True
+        )
+
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "❌ У меня нет права Manage Messages.",
+            ephemeral=True
+        )
+
 bot.run(TOKEN)
