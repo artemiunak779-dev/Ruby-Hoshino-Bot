@@ -443,6 +443,7 @@ def run_health_server():
 
 
 Thread(target=run_health_server, daemon=True).start()
+
 @bot.tree.command(name="clear", description="Очистить сообщения в канале")
 @app_commands.checks.has_permissions(manage_messages=True)
 @app_commands.describe(amount="Количество сообщений для удаления (1–100)")
@@ -450,6 +451,13 @@ async def clear(
     interaction: discord.Interaction,
     amount: app_commands.Range[int, 1, 100]
 ):
+    if not interaction.app_permissions.manage_messages:
+        await interaction.response.send_message(
+            "❌ У бота нет права Manage Messages.",
+            ephemeral=True
+        )
+        return
+
     await interaction.response.defer(ephemeral=True)
 
     try:
@@ -465,8 +473,15 @@ async def clear(
 
     except discord.Forbidden:
         await interaction.followup.send(
-            "❌ У меня нет права Manage Messages.",
+            "❌ У меня нет прав на удаление сообщений.",
             ephemeral=True
         )
+
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "❌ Discord не смог выполнить очистку. Попробуй ещё раз.",
+            ephemeral=True
+        )
+
 
 bot.run(TOKEN)
