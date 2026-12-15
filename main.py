@@ -18,8 +18,6 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ruby")
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 AI_API_KEY = os.getenv("AI_API_KEY")
 AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
@@ -69,6 +67,13 @@ async def db_init():
     await DB.execute("""CREATE TABLE IF NOT EXISTS trusted (
         guild_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS levels (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        xp INTEGER NOT NULL DEFAULT 0,
+        last_xp_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id)
     )""")
     await DB.commit()
@@ -154,6 +159,23 @@ async def on_message(message):
             except discord.HTTPException:
                 pass
         return
+
+    # Award 10 XP at most once every 15 minutes per member, per server.
+    now_xp = int(time.time())
+    async with DB.execute(
+        "SELECT last_xp_at FROM levels WHERE guild_id=? AND user_id=?",
+        (message.guild.id, message.author.id)
+    ) as cur:
+        level_row = await cur.fetchone()
+
+    if level_row is None or now_xp - level_row[0] >= 900:
+        await DB.execute("""
+            INSERT INTO levels (guild_id, user_id, xp, last_xp_at)
+            VALUES (?, ?, 10, ?)
+            ON CONFLICT(guild_id, user_id)
+            DO UPDATE SET xp = xp + 10, last_xp_at = excluded.last_xp_at
+        """, (message.guild.id, message.author.id, now_xp))
+        await DB.commit()
 
     if bot.user and bot.user in message.mentions:
         prompt = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
@@ -329,11 +351,57 @@ async def quote(interaction: discord.Interaction):
     ]
     await interaction.response.send_message(f"💬 «{random.choice(phrases)}» — Ruby")
 
+@bot.tree.command(name="rank", description="Посмотреть уровень и опыт участника")
+@app_commands.describe(member="Участник сервера (необязательно)")
+async def rank(interaction: discord.Interaction, member: discord.Member = None):
+    member = member or interaction.user
+    async with DB.execute(
+        "SELECT xp FROM levels WHERE guild_id=? AND user_id=?",
+        (interaction.guild_id, member.id)
+    ) as cur:
+        row = await cur.fetchone()
+
+    xp = row[0] if row else 0
+    level = int((xp / 100) ** 0.5) + 1
+    current_level_xp = (level - 1) ** 2 * 100
+    next_level_xp = level ** 2 * 100
+    progress = xp - current_level_xp
+    needed = next_level_xp - current_level_xp
+
+    await interaction.response.send_message(
+        f"🌟 **Ранг {member.display_name}**\n"
+        f"Уровень: **{level}**\n"
+        f"Опыт: **{xp} XP**\n"
+        f"До следующего уровня: **{needed - progress} XP**"
+    )
+
+
+@bot.tree.command(name="leaderboard", description="Топ-10 участников по опыту")
+async def leaderboard(interaction: discord.Interaction):
+    async with DB.execute(
+        "SELECT user_id, xp FROM levels WHERE guild_id=? ORDER BY xp DESC LIMIT 10",
+        (interaction.guild_id,)
+    ) as cur:
+        rows = await cur.fetchall()
+
+    if not rows:
+        await interaction.response.send_message("Пока никто не набрал XP!")
+        return
+
+    lines = []
+    for place, (user_id, xp) in enumerate(rows, start=1):
+        level = int((xp / 100) ** 0.5) + 1
+        lines.append(f"**{place}.** <@{user_id}> — уровень **{level}**, {xp} XP")
+
+    await interaction.response.send_message("🏆 **Топ-10 Ruby Hoshino**\n" + "\n".join(lines))
+
+
 @bot.tree.command(name="help", description="Показать список команд Ruby")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="🌟 Ruby Hoshino — команды", color=discord.Color.pink())
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear`", inline=False)
     embed.add_field(name="Защита", value="`/trust` `/untrust` — доверенный список анти-нюка. Анти-спам работает автоматически.", inline=False)
+    embed.add_field(name="Ранги", value="`/rank` — посмотреть ранг; `/leaderboard` — топ-10 по XP. За сообщения начисляется 10 XP раз в 15 минут.", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
     embed.add_field(name="Общение", value="Упомяни `@Ruby` и напиши сообщение — она ответит.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
