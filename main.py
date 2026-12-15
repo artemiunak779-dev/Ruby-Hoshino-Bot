@@ -356,4 +356,69 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.response.send_message(message, ephemeral=True)
 
 start_health_server()
+@bot.event
+async def on_member_join(member):
+    if not member.bot:
+        return
+
+    guild = member.guild
+    await asyncio.sleep(3)
+
+    try:
+        async for entry in guild.audit_logs(
+            limit=10,
+            action=discord.AuditLogAction.bot_add
+        ):
+            if not entry.target or entry.target.id != member.id:
+                continue
+
+            inviter = entry.user
+
+            if not inviter:
+                return
+
+            # Владелец и доверенные пользователи исключены
+            if inviter.id == guild.owner_id:
+                return
+
+            if await is_trusted(guild.id, inviter.id):
+                return
+
+            # Сообщение нарушителю
+            try:
+                await inviter.send(
+                    "⛔ Добавлять ботов могут только достойные!"
+                )
+            except discord.Forbidden:
+                pass
+
+            # Удаляем добавленного бота
+            try:
+                await member.ban(
+                    reason="Несанкционированное добавление бота"
+                )
+            except discord.Forbidden:
+                pass
+
+            # Баним пригласившего
+            try:
+                await guild.ban(
+                    inviter,
+                    reason="Несанкционированное добавление бота"
+                )
+            except discord.Forbidden:
+                pass
+
+            await log_to_mods(
+                guild,
+                f"🚨 Ruby заблокировала добавление бота. "
+                f"Нарушитель: {inviter}."
+            )
+            return
+
+    except discord.Forbidden:
+        await log_to_mods(
+            guild,
+            "⚠️ Ruby не хватает права View Audit Log."
+        )
 bot.run(TOKEN)
