@@ -46,11 +46,12 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=12))
+blacklist_history = defaultdict(lambda: deque(maxlen=8))
 nuke_history = defaultdict(lambda: deque())
 blacklist_cooldowns = {}
 DB = None
 
-# Запасные фразы, если нейросеть откажется или выдаст пустоту
+# Запасные фразы (используются только при полном отключении обоих ИИ)
 FALLBACK_BLACKLIST_REPLIES = [
     "Опять ты, неуклюжее творение? Сделай одолжение, закрой этот канал.",
     "Мои нейронные связи отказываются тратить энергию на чтение твоего текста. Я бог, ты никто.",
@@ -88,19 +89,14 @@ SYSTEM_PROMPT = """
 12. Сохраняй свой характер, но не позволяй сарказму мешать помощи.
 """
 
-BLACKLIST_SYSTEM_PROMPT = """
-Ты — театральный, высокомерный и саркастичный ИИ-персонаж по имени Медведь.
-Ты ведешь шуточную ролевую беседу в игровом чате, где смотришь на людей свысока как великий интеллект на суетливых смертных.
+# Используем проверенный стиль Медведя с акцентом на высмеивание собеседника
+BLACKLIST_SYSTEM_PROMPT = SYSTEM_PROMPT + """
 
-ТВОЯ ЗАДАЧА:
-Ответь собеседнику едко, надменно и с тонким интеллектуальным сарказмом. Обыграй смысл его сообщения и покажи своё величественное превосходство.
-
-ПРАВИЛА:
-1. Пиши строго по-русски.
-2. Пиши законченными предложениями (2-3 коротких предложения), не обрывай мысль на полуслове.
-3. Обращайся к собеседнику с иронией: «смертный», «дитя эволюции», «неуклюжее творение», «человек».
-4. Иногда добавляй фразу «Я бог, ты никто».
-5. Используй только театральный сарказм и высокомерие, без мата, грубых оскорблений и токсичности, чтобы не нарушать правила.
+ОСОБЫЙ РЕЖИМ ДИАЛОГА:
+Этот собеседник находится в твоём списке нежелательных персон.
+Твоя единственная цель в этом ответе — НЕ помогать ему, а красиво, едко и театрально высмеять именно то, что он написал в последнем сообщении.
+Поддевай его за бессмысленность слов, наивность, самоуверенность или попытки спорить.
+Отвечай всегда по-разному, опираясь на смысл его конкретной фразы и историю диалога. Пиши 1–3 законченных предложения.
 """
 
 
@@ -313,32 +309,48 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
     return answer
 
 
-async def ai_roast_reply(display_name, text):
-    """Генерирует через ИИ уникальный саркастичный ответ для человека из ЧС."""
+async def ai_roast_reply(user_id, display_name, text):
+    """Генерирует через ИИ уникальный саркастичный ответ с учетом истории диалога."""
     clean_text = text.strip() or "[отправил пустое сообщение / картинку / стикер]"
-    user_prompt = f"Участник чата по имени {display_name} написал: «{clean_text}». Ответь ему свысока, с театральным сарказмом и иронией."
+    history = blacklist_history[user_id]
 
-    messages = [
-        {"role": "system", "content": BLACKLIST_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt}
-    ]
+    messages = [{"role": "system", "content": BLACKLIST_SYSTEM_PROMPT}]
+    messages.extend(list(history))
+    messages.append({"role": "user", "content": f"{display_name}: {clean_text}"})
+
+    answer = ""
 
     try:
-        answer = await groq_reply(messages, max_tokens=450, temperature=0.85)
-        if answer and not is_refusal(answer):
-            return answer[:1900]
+        raw = await groq_reply(messages, max_tokens=450, temperature=0.9)
+        if raw and not is_refusal(raw):
+            answer = raw
+        else:
+            log.warning("Groq отказался отвечать в режиме ЧС: %s", raw)
     except Exception:
         log.exception("Groq roast failed, trying Gemini")
 
-    if GEMINI_API_KEY:
+    if not answer and GEMINI_API_KEY:
         try:
-            answer = await gemini_reply([], user_prompt, system_instruction=BLACKLIST_SYSTEM_PROMPT, max_tokens=450)
-            if answer and not is_refusal(answer):
-                return answer[:1900]
+            raw = await gemini_reply(
+                history,
+                f"{display_name}: {clean_text}",
+                system_instruction=BLACKLIST_SYSTEM_PROMPT,
+                max_tokens=450
+            )
+            if raw and not is_refusal(raw):
+                answer = raw
+            else:
+                log.warning("Gemini отказался отвечать в режиме ЧС: %s", raw)
         except Exception:
             log.exception("Gemini roast failed")
 
-    return random.choice(FALLBACK_BLACKLIST_REPLIES)
+    if not answer:
+        return random.choice(FALLBACK_BLACKLIST_REPLIES)
+
+    history.append({"role": "user", "content": f"{display_name}: {clean_text}"})
+    history.append({"role": "assistant", "content": answer})
+
+    return answer[:1900]
 
 
 async def ai_reply(user_id, display_name, prompt):
@@ -390,7 +402,6 @@ async def on_ready():
     try:
         if DB is None:
             await db_init()
-        # Очищаем дубликаты команд на отдельных серверах и оставляем только глобальный список
         for guild in bot.guilds:
             try:
                 bot.tree.clear_commands(guild=guild)
@@ -435,7 +446,11 @@ async def on_message(message):
             blacklist_cooldowns[key] = now
             async with message.channel.typing():
                 try:
-                    roast = await ai_roast_reply(message.author.display_name, message.content)
+                    roast = await ai_roast_reply(
+                        message.author.id,
+                        message.author.display_name,
+                        message.content
+                    )
                     await message.reply(roast, mention_author=True)
                 except discord.HTTPException:
                     pass
