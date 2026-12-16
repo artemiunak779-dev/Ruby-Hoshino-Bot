@@ -495,7 +495,7 @@ async def unmute(interaction: discord.Interaction, member: discord.Member, reaso
     await interaction.response.send_message(f"🔊 Мут с {member.mention} снят.", ephemeral=True)
 
 
-@bot.tree.command(name="clear", description="Удалить от 1 до 10000 недавних сообщений")
+@bot.tree.command(name="clear", description="Удалить от 1 до 100 недавних сообщений")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
     if not interaction.app_permissions.manage_messages:
