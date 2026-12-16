@@ -94,7 +94,6 @@ BLACKLIST_SYSTEM_PROMPT = """
 
 
 def is_refusal(text: str) -> bool:
-    """Проверяет, не выдала ли нейросеть стандартную заглушку отказа."""
     t = text.lower().strip()
     refusal_phrases = [
         "i'm sorry", "i cannot", "i can't", "as an ai",
@@ -176,9 +175,7 @@ async def is_blacklisted(guild_id, user_id):
 
 
 def is_complex_question(prompt):
-    """Определяет, стоит ли отправить вопрос в Gemini."""
     text = prompt.lower()
-
     complex_words = [
         "объясни подробно", "разбери подробно", "проанализируй",
         "программирование", "напиши код", "исправь код",
@@ -188,12 +185,10 @@ def is_complex_question(prompt):
         "сравни подробно", "пошагово", "алгоритм",
         "логика", "сложная задача"
     ]
-
     return len(text) > 350 or any(word in text for word in complex_words)
 
 
 async def groq_reply(messages, max_tokens=700, temperature=0.85):
-    """Получает быстрый ответ от Groq."""
     if not AI_API_KEY:
         raise RuntimeError("Не задан AI_API_KEY")
 
@@ -215,9 +210,7 @@ async def groq_reply(messages, max_tokens=700, temperature=0.85):
         async with session.post(url, headers=headers, json=payload) as response:
             if response.status >= 400:
                 body = await response.text()
-                raise RuntimeError(
-                    f"Groq API {response.status}: {body[:300]}"
-                )
+                raise RuntimeError(f"Groq API {response.status}: {body[:300]}")
             data = await response.json()
 
     answer = (
@@ -233,7 +226,6 @@ async def groq_reply(messages, max_tokens=700, temperature=0.85):
 
 
 async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_tokens=1200):
-    """Отправляет вопрос в Gemini."""
     if not GEMINI_API_KEY:
         raise RuntimeError("Не задан GEMINI_API_KEY")
 
@@ -247,7 +239,6 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
     }
 
     contents = []
-
     for item in history:
         role = "model" if item["role"] == "assistant" else "user"
         contents.append({
@@ -280,9 +271,7 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
         async with session.post(url, headers=headers, json=payload) as response:
             if response.status >= 400:
                 body = await response.text()
-                raise RuntimeError(
-                    f"Gemini API {response.status}: {body[:300]}"
-                )
+                raise RuntimeError(f"Gemini API {response.status}: {body[:300]}")
             data = await response.json()
 
     candidates = data.get("candidates", [])
@@ -303,7 +292,6 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
 
 
 async def ai_roast_reply(user_id, display_name, text):
-    """Генерирует ТОЛЬКО живой ответ от ИИ без заранее заготовленных фраз."""
     clean_text = text.strip() or "[отправил картинку или стикер без текста]"
     history = blacklist_history[user_id]
 
@@ -313,7 +301,6 @@ async def ai_roast_reply(user_id, display_name, text):
 
     answer = ""
 
-    # 1. Пробуем Groq
     if AI_API_KEY:
         try:
             raw = await groq_reply(messages, max_tokens=450, temperature=0.95)
@@ -324,7 +311,6 @@ async def ai_roast_reply(user_id, display_name, text):
         except Exception:
             log.exception("Groq roast failed")
 
-    # 2. Если Groq не ответил или сработала цензура — пробуем Gemini
     if not answer and GEMINI_API_KEY:
         try:
             raw = await gemini_reply(
@@ -340,8 +326,6 @@ async def ai_roast_reply(user_id, display_name, text):
         except Exception:
             log.exception("Gemini roast failed")
 
-    # 3. Если обе модели заблокировали слово (например, жесткий мат от юзера),
-    # просим ИИ ответить на нейтральный триггер, чтобы ответ всё равно сгенерировала нейросеть
     if not answer:
         neutral_prompt = f"{display_name} написал в чат неразборчивую чушь. Подколи его свысока в стиле Медведя."
         try:
@@ -390,10 +374,7 @@ async def ai_reply(user_id, display_name, prompt):
     if is_complex_question(prompt) and GEMINI_API_KEY:
         try:
             log.info("Сложный вопрос: используем Gemini")
-            answer = await gemini_reply(
-                history,
-                f"{display_name}: {prompt}"
-            )
+            answer = await gemini_reply(history, f"{display_name}: {prompt}")
         except Exception:
             log.exception("Gemini failed, switching to Groq")
 
@@ -459,7 +440,6 @@ async def on_message(message):
                 pass
         return
 
-    # ТАРГЕТИНГ ПО ЧЕРНОМУ СПИСКУ ЧЕРЕЗ ИИ
     if await is_blacklisted(message.guild.id, message.author.id):
         last_reply = blacklist_cooldowns.get(key, 0)
         if now - last_reply >= 5:
