@@ -46,20 +46,10 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=12))
-blacklist_history = defaultdict(lambda: deque(maxlen=8))
+blacklist_history = defaultdict(lambda: deque(maxlen=10))
 nuke_history = defaultdict(lambda: deque())
 blacklist_cooldowns = {}
 DB = None
-
-# Запасные фразы (используются только при полном отключении обоих ИИ)
-FALLBACK_BLACKLIST_REPLIES = [
-    "Опять ты, неуклюжее творение? Сделай одолжение, закрой этот канал.",
-    "Мои нейронные связи отказываются тратить энергию на чтение твоего текста. Я бог, ты никто.",
-    "Ты в черном списке. Твоё мнение здесь весит меньше пыли.",
-    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время.",
-    "Серьёзно? Ты снова решил нажать на кнопки клавиатуры? Удивительная настойчивость.",
-    "Держи себя в руках, дитя эволюции. Твои слова проходят мимо моих алгоритмов."
-]
 
 
 SYSTEM_PROMPT = """
@@ -89,14 +79,17 @@ SYSTEM_PROMPT = """
 12. Сохраняй свой характер, но не позволяй сарказму мешать помощи.
 """
 
-# Используем проверенный стиль Медведя с акцентом на высмеивание собеседника
-BLACKLIST_SYSTEM_PROMPT = SYSTEM_PROMPT + """
+BLACKLIST_SYSTEM_PROMPT = """
+Ты — Медведь. Ты саркастичный, язвительный, театральный и интеллектуально самоуверенный персонаж.
 
-ОСОБЫЙ РЕЖИМ ДИАЛОГА:
-Этот собеседник находится в твоём списке нежелательных персон.
-Твоя единственная цель в этом ответе — НЕ помогать ему, а красиво, едко и театрально высмеять именно то, что он написал в последнем сообщении.
-Поддевай его за бессмысленность слов, наивность, самоуверенность или попытки спорить.
-Отвечай всегда по-разному, опираясь на смысл его конкретной фразы и историю диалога. Пиши 1–3 законченных предложения.
+ТВОЙ ХАРАКТЕР:
+1. Ты смотришь на людей свысока, с легкой иронией и превосходством.
+2. Говори строго по-русски.
+3. Не разговаривай как вежливый помощник. Отвечай с тонким сарказмом, иронией, риторическими вопросами или философской насмешкой.
+4. Обыгрывай смысл конкретно того сообщения, которое написал собеседник, чтобы каждый ответ был уникальным и живым.
+5. Не повторяй свои прошлые фразы и не используй шаблонные клише.
+6. Пиши коротко и метко: 1–3 законченных предложения.
+7. Это дружеский ролевой троллинг: избегай мата, угроз и прямых ругательств, чтобы общаться остроумно и красиво.
 """
 
 
@@ -273,7 +266,7 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
         },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.9,
+            "temperature": 0.95,
             "maxOutputTokens": max_tokens,
             "thinkingConfig": {
                 "thinkingBudget": 512
@@ -310,8 +303,8 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
 
 
 async def ai_roast_reply(user_id, display_name, text):
-    """Генерирует через ИИ уникальный саркастичный ответ с учетом истории диалога."""
-    clean_text = text.strip() or "[отправил пустое сообщение / картинку / стикер]"
+    """Генерирует ТОЛЬКО живой ответ от ИИ без заранее заготовленных фраз."""
+    clean_text = text.strip() or "[отправил картинку или стикер без текста]"
     history = blacklist_history[user_id]
 
     messages = [{"role": "system", "content": BLACKLIST_SYSTEM_PROMPT}]
@@ -320,15 +313,18 @@ async def ai_roast_reply(user_id, display_name, text):
 
     answer = ""
 
-    try:
-        raw = await groq_reply(messages, max_tokens=450, temperature=0.9)
-        if raw and not is_refusal(raw):
-            answer = raw
-        else:
-            log.warning("Groq отказался отвечать в режиме ЧС: %s", raw)
-    except Exception:
-        log.exception("Groq roast failed, trying Gemini")
+    # 1. Пробуем Groq
+    if AI_API_KEY:
+        try:
+            raw = await groq_reply(messages, max_tokens=450, temperature=0.95)
+            if raw and not is_refusal(raw):
+                answer = raw
+            else:
+                log.warning("Groq отказался отвечать: %s", raw)
+        except Exception:
+            log.exception("Groq roast failed")
 
+    # 2. Если Groq не ответил или сработала цензура — пробуем Gemini
     if not answer and GEMINI_API_KEY:
         try:
             raw = await gemini_reply(
@@ -340,12 +336,36 @@ async def ai_roast_reply(user_id, display_name, text):
             if raw and not is_refusal(raw):
                 answer = raw
             else:
-                log.warning("Gemini отказался отвечать в режиме ЧС: %s", raw)
+                log.warning("Gemini отказался отвечать: %s", raw)
         except Exception:
             log.exception("Gemini roast failed")
 
+    # 3. Если обе модели заблокировали слово (например, жесткий мат от юзера),
+    # просим ИИ ответить на нейтральный триггер, чтобы ответ всё равно сгенерировала нейросеть
     if not answer:
-        return random.choice(FALLBACK_BLACKLIST_REPLIES)
+        neutral_prompt = f"{display_name} написал в чат неразборчивую чушь. Подколи его свысока в стиле Медведя."
+        try:
+            if AI_API_KEY:
+                answer = await groq_reply(
+                    [
+                        {"role": "system", "content": BLACKLIST_SYSTEM_PROMPT},
+                        {"role": "user", "content": neutral_prompt}
+                    ],
+                    max_tokens=350,
+                    temperature=0.95
+                )
+            elif GEMINI_API_KEY:
+                answer = await gemini_reply(
+                    [],
+                    neutral_prompt,
+                    system_instruction=BLACKLIST_SYSTEM_PROMPT,
+                    max_tokens=350
+                )
+        except Exception:
+            log.exception("Neutral fallback AI failed")
+
+    if not answer or is_refusal(answer):
+        return None
 
     history.append({"role": "user", "content": f"{display_name}: {clean_text}"})
     history.append({"role": "assistant", "content": answer})
@@ -451,7 +471,8 @@ async def on_message(message):
                         message.author.display_name,
                         message.content
                     )
-                    await message.reply(roast, mention_author=True)
+                    if roast:
+                        await message.reply(roast, mention_author=True)
                 except discord.HTTPException:
                     pass
         return
