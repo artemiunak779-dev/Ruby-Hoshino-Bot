@@ -50,13 +50,12 @@ nuke_history = defaultdict(lambda: deque())
 blacklist_cooldowns = {}
 DB = None
 
-BLACKLIST_REPLIES = [
+# Запасные фразы, если ИИ вдруг не ответит
+FALLBACK_BLACKLIST_REPLIES = [
     "Опять ты, неуклюжее творение? Сделай одолжение, закрой этот канал.",
     "Мои нейронные связи отказываются тратить энергию на чтение твоего текста. Я бог, ты никто.",
     "Ты в черном списке. Твоё мнение здесь весит меньше пыли.",
-    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время.",
-    "Серьёзно? Ты снова решил нажать на кнопки клавиатуры? Удивительная настойчивость.",
-    "Держи себя в руках, дитя эволюции. Твои слова проходят мимо моих алгоритмов."
+    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время."
 ]
 
 
@@ -85,6 +84,19 @@ SYSTEM_PROMPT = """
     чего не знаешь.
 11. Если задача сложная, не ограничивайся коротким ответом.
 12. Сохраняй свой характер, но не позволяй сарказму мешать помощи.
+"""
+
+BLACKLIST_SYSTEM_PROMPT = """
+Ты — Медведь. Ты саркастичный, надменный, язвительный и театральный собеседник с комплексом бога.
+Сейчас перед тобой человек из ЧЕРНОГО СПИСКА. Он написал сообщение в чат, и твоя задача — жестоко высмеять его слова, придраться к любому смыслу, показать своё полное превосходство и дать понять, что он ничтожество по сравнению с тобой.
+
+ПРАВИЛА ОТВЕТА:
+1. Отвечай конкретно на то, что он написал в этом сообщении, чтобы ответ был каждый раз разным и бил точно в цель.
+2. Используй едкий сарказм, высокомерие, уничижительную иронию. Называй его «ничтожеством», «жалкой букашкой», «ошибкой эволюции», «смертным».
+3. Иногда вставляй фразу «Я бог, ты никто», но не в каждом ответе.
+4. Пиши коротко и хлестко — 1–3 предложения, чтобы бить наповал, а не читать длинные лекции.
+5. Не помогай ему ни с какими вопросами и задачами, только высмеивай.
+6. Строго соблюдай правила Discord: без мата, без угроз реальным насилием, без запрещенных тем.
 """
 
 
@@ -176,7 +188,7 @@ def is_complex_question(prompt):
     return len(text) > 350 or any(word in text for word in complex_words)
 
 
-async def groq_reply(messages):
+async def groq_reply(messages, max_tokens=700, temperature=0.85):
     """Получает быстрый ответ от Groq."""
     if not AI_API_KEY:
         raise RuntimeError("Не задан AI_API_KEY")
@@ -189,8 +201,8 @@ async def groq_reply(messages):
     payload = {
         "model": AI_MODEL,
         "messages": messages,
-        "temperature": 0.85,
-        "max_tokens": 700
+        "temperature": temperature,
+        "max_tokens": max_tokens
     }
 
     timeout = aiohttp.ClientTimeout(total=35)
@@ -216,8 +228,8 @@ async def groq_reply(messages):
     return answer
 
 
-async def gemini_reply(history, prompt):
-    """Отправляет сложный вопрос в Gemini."""
+async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_tokens=1200):
+    """Отправляет вопрос в Gemini."""
     if not GEMINI_API_KEY:
         raise RuntimeError("Не задан GEMINI_API_KEY")
 
@@ -246,14 +258,14 @@ async def gemini_reply(history, prompt):
 
     payload = {
         "systemInstruction": {
-            "parts": [{"text": SYSTEM_PROMPT}]
+            "parts": [{"text": system_instruction}]
         },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.85,
-            "maxOutputTokens": 1200,
+            "temperature": 0.9,
+            "maxOutputTokens": max_tokens,
             "thinkingConfig": {
-                "thinkingBudget": 1024
+                "thinkingBudget": 512
             }
         }
     }
@@ -284,6 +296,34 @@ async def gemini_reply(history, prompt):
         raise RuntimeError("Gemini вернул пустой ответ")
 
     return answer
+
+
+async def ai_roast_reply(display_name, text):
+    """Генерирует через ИИ уникальный язвительный ответ для человека из ЧС."""
+    clean_text = text.strip() or "[отправил пустое сообщение / картинку / стикер]"
+    user_prompt = f"Игрок из черного списка по имени {display_name} написал в чат: «{clean_text}». Унизь его в своём стиле."
+
+    messages = [
+        {"role": "system", "content": BLACKLIST_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt}
+    ]
+
+    try:
+        answer = await groq_reply(messages, max_tokens=250, temperature=0.95)
+        if answer:
+            return answer[:1900]
+    except Exception:
+        log.exception("Groq roast failed, trying Gemini")
+
+    if GEMINI_API_KEY:
+        try:
+            answer = await gemini_reply([], user_prompt, system_instruction=BLACKLIST_SYSTEM_PROMPT, max_tokens=250)
+            if answer:
+                return answer[:1900]
+        except Exception:
+            log.exception("Gemini roast failed")
+
+    return random.choice(FALLBACK_BLACKLIST_REPLIES)
 
 
 async def ai_reply(user_id, display_name, prompt):
@@ -335,7 +375,14 @@ async def on_ready():
     try:
         if DB is None:
             await db_init()
+        # Синхронизируем слэш-команды глобально и для всех текущих серверов (чтобы появились мгновенно)
         await bot.tree.sync()
+        for guild in bot.guilds:
+            try:
+                bot.tree.copy_global_to(guild=guild)
+                await bot.tree.sync(guild=guild)
+            except discord.HTTPException:
+                pass
         log.info("Slash commands synced.")
     except Exception:
         log.exception("Startup initialization or command sync failed")
@@ -366,15 +413,18 @@ async def on_message(message):
                 pass
         return
 
-    # Таргетинг по черному списку
+    # ТАРГЕТИНГ ПО ЧЕРНОМУ СПИСКУ ЧЕРЕЗ ИИ (реагирует на ЛЮБОЕ сообщение без упоминания)
     if await is_blacklisted(message.guild.id, message.author.id):
         last_reply = blacklist_cooldowns.get(key, 0)
-        if now - last_reply >= 15:
+        # Кулдаун 8 секунд, чтобы не словить бан API Discord при спаме
+        if now - last_reply >= 8:
             blacklist_cooldowns[key] = now
-            try:
-                await message.reply(random.choice(BLACKLIST_REPLIES), mention_author=True)
-            except discord.HTTPException:
-                pass
+            async with message.channel.typing():
+                try:
+                    roast = await ai_roast_reply(message.author.display_name, message.content)
+                    await message.reply(roast, mention_author=True)
+                except discord.HTTPException:
+                    pass
         return
 
     if bot.user and bot.user in message.mentions:
@@ -441,7 +491,7 @@ async def on_guild_channel_delete(channel):
     await check_nuke_action(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
 
 
-@bot.tree.command(name="blacklist_add", description="Добавить участника в черный список (бот будет отвечать ему грубо)")
+@bot.tree.command(name="blacklist_add", description="Добавить участника в черный список (ИИ будет таргетить его)")
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(member="Кого добавить под таргет", reason="Причина (необязательно)")
 async def blacklist_add(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
@@ -453,7 +503,7 @@ async def blacklist_add(interaction: discord.Interaction, member: discord.Member
     )
     await DB.commit()
     await interaction.response.send_message(
-        f"🎯 {member.mention} добавлен в черный список. Теперь Медведь будет за ним присматривать.",
+        f"🎯 {member.mention} добавлен в черный список. Теперь Медведь будет отвечать ему лично на каждое сообщение.",
         ephemeral=True
     )
     await log_to_mods(interaction.guild, f"🎯 BLACKLIST ADD: {member} добавлен в ЧС ({interaction.user}). Причина: {reason}")
