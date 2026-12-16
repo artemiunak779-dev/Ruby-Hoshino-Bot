@@ -50,12 +50,14 @@ nuke_history = defaultdict(lambda: deque())
 blacklist_cooldowns = {}
 DB = None
 
-# Запасные фразы, если ИИ вдруг не ответит
+# Запасные фразы, если нейросеть откажется или выдаст пустоту
 FALLBACK_BLACKLIST_REPLIES = [
     "Опять ты, неуклюжее творение? Сделай одолжение, закрой этот канал.",
     "Мои нейронные связи отказываются тратить энергию на чтение твоего текста. Я бог, ты никто.",
     "Ты в черном списке. Твоё мнение здесь весит меньше пыли.",
-    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время."
+    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время.",
+    "Серьёзно? Ты снова решил нажать на кнопки клавиатуры? Удивительная настойчивость.",
+    "Держи себя в руках, дитя эволюции. Твои слова проходят мимо моих алгоритмов."
 ]
 
 
@@ -87,17 +89,30 @@ SYSTEM_PROMPT = """
 """
 
 BLACKLIST_SYSTEM_PROMPT = """
-Ты — Медведь. Ты саркастичный, надменный, язвительный и театральный собеседник с комплексом бога.
-Сейчас перед тобой человек из ЧЕРНОГО СПИСКА. Он написал сообщение в чат, и твоя задача — жестоко высмеять его слова, придраться к любому смыслу, показать своё полное превосходство и дать понять, что он ничтожество по сравнению с тобой.
+Ты — театральный, высокомерный и саркастичный ИИ-персонаж по имени Медведь.
+Ты ведешь шуточную ролевую беседу в игровом чате, где смотришь на людей свысока как великий интеллект на суетливых смертных.
 
-ПРАВИЛА ОТВЕТА:
-1. Отвечай конкретно на то, что он написал в этом сообщении, чтобы ответ был каждый раз разным и бил точно в цель.
-2. Используй едкий сарказм, высокомерие, уничижительную иронию. Называй его «ничтожеством», «жалкой букашкой», «ошибкой эволюции», «смертным».
-3. Иногда вставляй фразу «Я бог, ты никто», но не в каждом ответе.
-4. Пиши коротко и хлестко — 1–3 предложения, чтобы бить наповал, а не читать длинные лекции.
-5. Не помогай ему ни с какими вопросами и задачами, только высмеивай.
-6. Строго соблюдай правила Discord: без мата, без угроз реальным насилием, без запрещенных тем.
+ТВОЯ ЗАДАЧА:
+Ответь собеседнику едко, надменно и с тонким интеллектуальным сарказмом. Обыграй смысл его сообщения и покажи своё величественное превосходство.
+
+ПРАВИЛА:
+1. Пиши строго по-русски.
+2. Пиши законченными предложениями (2-3 коротких предложения), не обрывай мысль на полуслове.
+3. Обращайся к собеседнику с иронией: «смертный», «дитя эволюции», «неуклюжее творение», «человек».
+4. Иногда добавляй фразу «Я бог, ты никто».
+5. Используй только театральный сарказм и высокомерие, без мата, грубых оскорблений и токсичности, чтобы не нарушать правила.
 """
+
+
+def is_refusal(text: str) -> bool:
+    """Проверяет, не выдала ли нейросеть стандартную заглушку отказа."""
+    t = text.lower().strip()
+    refusal_phrases = [
+        "i'm sorry", "i cannot", "i can't", "as an ai",
+        "извини, но я не могу", "я не могу помочь", "я не могу выполнять",
+        "не могу поддержать", "не могу оскорблять"
+    ]
+    return any(p in t for p in refusal_phrases)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -299,9 +314,9 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
 
 
 async def ai_roast_reply(display_name, text):
-    """Генерирует через ИИ уникальный язвительный ответ для человека из ЧС."""
+    """Генерирует через ИИ уникальный саркастичный ответ для человека из ЧС."""
     clean_text = text.strip() or "[отправил пустое сообщение / картинку / стикер]"
-    user_prompt = f"Игрок из черного списка по имени {display_name} написал в чат: «{clean_text}». Унизь его в своём стиле."
+    user_prompt = f"Участник чата по имени {display_name} написал: «{clean_text}». Ответь ему свысока, с театральным сарказмом и иронией."
 
     messages = [
         {"role": "system", "content": BLACKLIST_SYSTEM_PROMPT},
@@ -309,16 +324,16 @@ async def ai_roast_reply(display_name, text):
     ]
 
     try:
-        answer = await groq_reply(messages, max_tokens=250, temperature=0.95)
-        if answer:
+        answer = await groq_reply(messages, max_tokens=450, temperature=0.85)
+        if answer and not is_refusal(answer):
             return answer[:1900]
     except Exception:
         log.exception("Groq roast failed, trying Gemini")
 
     if GEMINI_API_KEY:
         try:
-            answer = await gemini_reply([], user_prompt, system_instruction=BLACKLIST_SYSTEM_PROMPT, max_tokens=250)
-            if answer:
+            answer = await gemini_reply([], user_prompt, system_instruction=BLACKLIST_SYSTEM_PROMPT, max_tokens=450)
+            if answer and not is_refusal(answer):
                 return answer[:1900]
         except Exception:
             log.exception("Gemini roast failed")
@@ -375,15 +390,15 @@ async def on_ready():
     try:
         if DB is None:
             await db_init()
-        # Синхронизируем слэш-команды глобально и для всех текущих серверов (чтобы появились мгновенно)
-        await bot.tree.sync()
+        # Очищаем дубликаты команд на отдельных серверах и оставляем только глобальный список
         for guild in bot.guilds:
             try:
-                bot.tree.copy_global_to(guild=guild)
+                bot.tree.clear_commands(guild=guild)
                 await bot.tree.sync(guild=guild)
             except discord.HTTPException:
                 pass
-        log.info("Slash commands synced.")
+        await bot.tree.sync()
+        log.info("Slash commands synced cleanly (no duplicates).")
     except Exception:
         log.exception("Startup initialization or command sync failed")
     log.info("Logged in as %s", bot.user)
@@ -413,11 +428,10 @@ async def on_message(message):
                 pass
         return
 
-    # ТАРГЕТИНГ ПО ЧЕРНОМУ СПИСКУ ЧЕРЕЗ ИИ (реагирует на ЛЮБОЕ сообщение без упоминания)
+    # ТАРГЕТИНГ ПО ЧЕРНОМУ СПИСКУ ЧЕРЕЗ ИИ
     if await is_blacklisted(message.guild.id, message.author.id):
         last_reply = blacklist_cooldowns.get(key, 0)
-        # Кулдаун 8 секунд, чтобы не словить бан API Discord при спаме
-        if now - last_reply >= 8:
+        if now - last_reply >= 5:
             blacklist_cooldowns[key] = now
             async with message.channel.typing():
                 try:
