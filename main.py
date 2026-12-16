@@ -18,8 +18,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("medved")
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 
 # Groq — быстрые ответы
 AI_API_KEY = os.getenv("AI_API_KEY")
@@ -46,9 +46,7 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=12))
-blacklist_history = defaultdict(lambda: deque(maxlen=10))
 nuke_history = defaultdict(lambda: deque())
-blacklist_cooldowns = {}
 DB = None
 
 
@@ -78,29 +76,6 @@ SYSTEM_PROMPT = """
 11. Если задача сложная, не ограничивайся коротким ответом.
 12. Сохраняй свой характер, но не позволяй сарказму мешать помощи.
 """
-
-BLACKLIST_SYSTEM_PROMPT = """
-Ты — Медведь. Ты саркастичный, язвительный, театральный и интеллектуально самоуверенный персонаж.
-
-ТВОЙ ХАРАКТЕР:
-1. Ты смотришь на людей свысока, с легкой иронией и превосходством.
-2. Говори строго по-русски.
-3. Не разговаривай как вежливый помощник. Отвечай с тонким сарказмом, иронией, риторическими вопросами или философской насмешкой.
-4. Обыгрывай смысл конкретно того сообщения, которое написал собеседник, чтобы каждый ответ был уникальным и живым.
-5. Не повторяй свои прошлые фразы и не используй шаблонные клише.
-6. Пиши коротко и метко: 1–3 законченных предложения.
-7. Это дружеский ролевой троллинг: избегай мата, угроз и прямых ругательств, чтобы общаться остроумно и красиво.
-"""
-
-
-def is_refusal(text: str) -> bool:
-    t = text.lower().strip()
-    refusal_phrases = [
-        "i'm sorry", "i cannot", "i can't", "as an ai",
-        "извини, но я не могу", "я не могу помочь", "я не могу выполнять",
-        "не могу поддержать", "не могу оскорблять"
-    ]
-    return any(p in t for p in refusal_phrases)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -136,12 +111,6 @@ async def db_init():
         user_id INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
     )""")
-    await DB.execute("""CREATE TABLE IF NOT EXISTS blacklist (
-        guild_id INTEGER NOT NULL,
-        user_id INTEGER NOT NULL,
-        reason TEXT,
-        PRIMARY KEY (guild_id, user_id)
-    )""")
     await DB.commit()
 
 
@@ -164,18 +133,10 @@ async def is_trusted(guild_id, user_id):
         return await cur.fetchone() is not None
 
 
-async def is_blacklisted(guild_id, user_id):
-    if DB is None:
-        return False
-    async with DB.execute(
-        "SELECT 1 FROM blacklist WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id)
-    ) as cur:
-        return await cur.fetchone() is not None
-
-
 def is_complex_question(prompt):
+    """Определяет, стоит ли отправить вопрос в Gemini."""
     text = prompt.lower()
+
     complex_words = [
         "объясни подробно", "разбери подробно", "проанализируй",
         "программирование", "напиши код", "исправь код",
@@ -185,10 +146,12 @@ def is_complex_question(prompt):
         "сравни подробно", "пошагово", "алгоритм",
         "логика", "сложная задача"
     ]
+
     return len(text) > 350 or any(word in text for word in complex_words)
 
 
-async def groq_reply(messages, max_tokens=700, temperature=0.85):
+async def groq_reply(messages):
+    """Получает быстрый ответ от Groq."""
     if not AI_API_KEY:
         raise RuntimeError("Не задан AI_API_KEY")
 
@@ -200,8 +163,8 @@ async def groq_reply(messages, max_tokens=700, temperature=0.85):
     payload = {
         "model": AI_MODEL,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens
+        "temperature": 0.85,
+        "max_tokens": 700
     }
 
     timeout = aiohttp.ClientTimeout(total=35)
@@ -210,7 +173,9 @@ async def groq_reply(messages, max_tokens=700, temperature=0.85):
         async with session.post(url, headers=headers, json=payload) as response:
             if response.status >= 400:
                 body = await response.text()
-                raise RuntimeError(f"Groq API {response.status}: {body[:300]}")
+                raise RuntimeError(
+                    f"Groq API {response.status}: {body[:300]}"
+                )
             data = await response.json()
 
     answer = (
@@ -225,7 +190,8 @@ async def groq_reply(messages, max_tokens=700, temperature=0.85):
     return answer
 
 
-async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_tokens=1200):
+async def gemini_reply(history, prompt):
+    """Отправляет сложный вопрос в Gemini."""
     if not GEMINI_API_KEY:
         raise RuntimeError("Не задан GEMINI_API_KEY")
 
@@ -239,6 +205,7 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
     }
 
     contents = []
+
     for item in history:
         role = "model" if item["role"] == "assistant" else "user"
         contents.append({
@@ -253,14 +220,14 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
 
     payload = {
         "systemInstruction": {
-            "parts": [{"text": system_instruction}]
+            "parts": [{"text": SYSTEM_PROMPT}]
         },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.95,
-            "maxOutputTokens": max_tokens,
+            "temperature": 0.85,
+            "maxOutputTokens": 1200,
             "thinkingConfig": {
-                "thinkingBudget": 512
+                "thinkingBudget": 1024
             }
         }
     }
@@ -271,7 +238,9 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
         async with session.post(url, headers=headers, json=payload) as response:
             if response.status >= 400:
                 body = await response.text()
-                raise RuntimeError(f"Gemini API {response.status}: {body[:300]}")
+                raise RuntimeError(
+                    f"Gemini API {response.status}: {body[:300]}"
+                )
             data = await response.json()
 
     candidates = data.get("candidates", [])
@@ -291,72 +260,6 @@ async def gemini_reply(history, prompt, system_instruction=SYSTEM_PROMPT, max_to
     return answer
 
 
-async def ai_roast_reply(user_id, display_name, text):
-    clean_text = text.strip() or "[отправил картинку или стикер без текста]"
-    history = blacklist_history[user_id]
-
-    messages = [{"role": "system", "content": BLACKLIST_SYSTEM_PROMPT}]
-    messages.extend(list(history))
-    messages.append({"role": "user", "content": f"{display_name}: {clean_text}"})
-
-    answer = ""
-
-    if AI_API_KEY:
-        try:
-            raw = await groq_reply(messages, max_tokens=450, temperature=0.95)
-            if raw and not is_refusal(raw):
-                answer = raw
-            else:
-                log.warning("Groq отказался отвечать: %s", raw)
-        except Exception:
-            log.exception("Groq roast failed")
-
-    if not answer and GEMINI_API_KEY:
-        try:
-            raw = await gemini_reply(
-                history,
-                f"{display_name}: {clean_text}",
-                system_instruction=BLACKLIST_SYSTEM_PROMPT,
-                max_tokens=450
-            )
-            if raw and not is_refusal(raw):
-                answer = raw
-            else:
-                log.warning("Gemini отказался отвечать: %s", raw)
-        except Exception:
-            log.exception("Gemini roast failed")
-
-    if not answer:
-        neutral_prompt = f"{display_name} написал в чат неразборчивую чушь. Подколи его свысока в стиле Медведя."
-        try:
-            if AI_API_KEY:
-                answer = await groq_reply(
-                    [
-                        {"role": "system", "content": BLACKLIST_SYSTEM_PROMPT},
-                        {"role": "user", "content": neutral_prompt}
-                    ],
-                    max_tokens=350,
-                    temperature=0.95
-                )
-            elif GEMINI_API_KEY:
-                answer = await gemini_reply(
-                    [],
-                    neutral_prompt,
-                    system_instruction=BLACKLIST_SYSTEM_PROMPT,
-                    max_tokens=350
-                )
-        except Exception:
-            log.exception("Neutral fallback AI failed")
-
-    if not answer or is_refusal(answer):
-        return None
-
-    history.append({"role": "user", "content": f"{display_name}: {clean_text}"})
-    history.append({"role": "assistant", "content": answer})
-
-    return answer[:1900]
-
-
 async def ai_reply(user_id, display_name, prompt):
     history = chat_history[user_id]
 
@@ -371,13 +274,19 @@ async def ai_reply(user_id, display_name, prompt):
 
     answer = ""
 
+    # Сложные вопросы сначала отправляются в Gemini.
     if is_complex_question(prompt) and GEMINI_API_KEY:
         try:
             log.info("Сложный вопрос: используем Gemini")
-            answer = await gemini_reply(history, f"{display_name}: {prompt}")
+            answer = await gemini_reply(
+                history,
+                f"{display_name}: {prompt}"
+            )
         except Exception:
             log.exception("Gemini failed, switching to Groq")
 
+    # Обычные вопросы идут в Groq.
+    # Если Gemini не ответил, Groq используется как запасной вариант.
     if not answer:
         try:
             log.info("Используем Groq")
@@ -403,14 +312,8 @@ async def on_ready():
     try:
         if DB is None:
             await db_init()
-        for guild in bot.guilds:
-            try:
-                bot.tree.clear_commands(guild=guild)
-                await bot.tree.sync(guild=guild)
-            except discord.HTTPException:
-                pass
         await bot.tree.sync()
-        log.info("Slash commands synced cleanly (no duplicates).")
+        log.info("Slash commands synced.")
     except Exception:
         log.exception("Startup initialization or command sync failed")
     log.info("Logged in as %s", bot.user)
@@ -440,23 +343,6 @@ async def on_message(message):
                 pass
         return
 
-    if await is_blacklisted(message.guild.id, message.author.id):
-        last_reply = blacklist_cooldowns.get(key, 0)
-        if now - last_reply >= 5:
-            blacklist_cooldowns[key] = now
-            async with message.channel.typing():
-                try:
-                    roast = await ai_roast_reply(
-                        message.author.id,
-                        message.author.display_name,
-                        message.content
-                    )
-                    if roast:
-                        await message.reply(roast, mention_author=True)
-                except discord.HTTPException:
-                    pass
-        return
-
     if bot.user and bot.user in message.mentions:
         prompt = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
         if not prompt:
@@ -479,6 +365,7 @@ async def on_message(message):
                 )
 
 
+# Анти-нюк отслеживает подозрительные действия и предупреждает модераторов.
 async def check_nuke_action(guild, action, target_id=None):
     try:
         async for entry in guild.audit_logs(limit=5, action=action):
@@ -519,54 +406,6 @@ async def on_member_ban(guild, user):
 @bot.event
 async def on_guild_channel_delete(channel):
     await check_nuke_action(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
-
-
-@bot.tree.command(name="blacklist_add", description="Добавить участника в черный список (ИИ будет таргетить его)")
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(member="Кого добавить под таргет", reason="Причина (необязательно)")
-async def blacklist_add(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
-    if member.bot or member.id == interaction.guild.owner_id:
-        return await interaction.response.send_message("Этого пользователя нельзя добавить в черный список.", ephemeral=True)
-    await DB.execute(
-        "INSERT OR REPLACE INTO blacklist (guild_id, user_id, reason) VALUES (?, ?, ?)",
-        (interaction.guild_id, member.id, reason[:200])
-    )
-    await DB.commit()
-    await interaction.response.send_message(
-        f"🎯 {member.mention} добавлен в черный список. Теперь Медведь будет отвечать ему лично на каждое сообщение.",
-        ephemeral=True
-    )
-    await log_to_mods(interaction.guild, f"🎯 BLACKLIST ADD: {member} добавлен в ЧС ({interaction.user}). Причина: {reason}")
-
-
-@bot.tree.command(name="blacklist_remove", description="Убрать участника из черного списка")
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(member="Кого убрать из черного списка")
-async def blacklist_remove(interaction: discord.Interaction, member: discord.Member):
-    cur = await DB.execute(
-        "DELETE FROM blacklist WHERE guild_id=? AND user_id=?",
-        (interaction.guild_id, member.id)
-    )
-    await DB.commit()
-    if cur.rowcount:
-        await interaction.response.send_message(f"✅ {member.mention} удалён из черного списка.", ephemeral=True)
-        await log_to_mods(interaction.guild, f"✅ BLACKLIST REMOVE: {member} убран из ЧС ({interaction.user}).")
-    else:
-        await interaction.response.send_message("Этого пользователя нет в черном списке.", ephemeral=True)
-
-
-@bot.tree.command(name="blacklist_list", description="Показать всех участников в черном списке")
-@app_commands.checks.has_permissions(administrator=True)
-async def blacklist_list(interaction: discord.Interaction):
-    async with DB.execute(
-        "SELECT user_id, reason FROM blacklist WHERE guild_id=?",
-        (interaction.guild_id,)
-    ) as cur:
-        rows = await cur.fetchall()
-    if not rows:
-        return await interaction.response.send_message("Черный список пуст.", ephemeral=True)
-    lines = [f"• <@{r[0]}> (`{r[0]}`) — {r[1]}" for r in rows]
-    await interaction.response.send_message("🎯 **Черный список сервера:**\n" + "\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="warn", description="Выдать участнику предупреждение")
@@ -706,7 +545,7 @@ async def quote(interaction: discord.Interaction):
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="🐻 Медведь — команды", color=discord.Color.dark_gold())
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear`", inline=False)
-    embed.add_field(name="Защита и ЧС", value="`/trust` `/untrust` `/blacklist_add` `/blacklist_remove` `/blacklist_list`", inline=False)
+    embed.add_field(name="Защита", value="`/trust` `/untrust` — доверенный список анти-нюка. Анти-спам работает автоматически.", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
     embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
