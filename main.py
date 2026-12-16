@@ -534,9 +534,9 @@ async def coin(interaction: discord.Interaction):
 @bot.tree.command(name="quote", description="Случайная фраза Медведя")
 async def quote(interaction: discord.Interaction):
     phrases = [
-        "Даже самый долгий день заканчивается. Не забывай отдыхать.",
+        "Иди отдохни ничтожество все выберут меня, а не тебя.",
         "План хороший. Теперь осталось сделать вид, что всё было задумано.",
-        "Уверенность — это когда нажал Deploy и не смотришь логи каждую секунду."
+        "Уверенность — это когда пытался пукнуть в классе как девочка, а пукнул как медветь."
     ]
     await interaction.response.send_message(f"💬 «{random.choice(phrases)}» — Медведь")
 
@@ -588,7 +588,7 @@ async def on_member_join(member):
                 return
 
             try:
-                await inviter.send("⛔ Добавлять ботов могут только доверенные пользователи!")
+                await inviter.send("⛔ Эй ты ничтожество только избранные могут добавить бота!")
             except discord.Forbidden:
                 pass
 
