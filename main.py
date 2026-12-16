@@ -18,8 +18,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("medved")
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_KEY = os.environ["SUPABASE_KEY"]
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 # Groq — быстрые ответы
 AI_API_KEY = os.getenv("AI_API_KEY")
@@ -47,7 +47,17 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=12))
 nuke_history = defaultdict(lambda: deque())
+blacklist_cooldowns = {}
 DB = None
+
+BLACKLIST_REPLIES = [
+    "Опять ты, неуклюжее творение? Сделай одолжение, закрой этот канал.",
+    "Мои нейронные связи отказываются тратить энергию на чтение твоего текста. Я бог, ты никто.",
+    "Ты в черном списке. Твоё мнение здесь весит меньше пыли.",
+    "Я бы ответил по существу, смертный, но мне лень тратить на тебя процессорное время.",
+    "Серьёзно? Ты снова решил нажать на кнопки клавиатуры? Удивительная настойчивость.",
+    "Держи себя в руках, дитя эволюции. Твои слова проходят мимо моих алгоритмов."
+]
 
 
 SYSTEM_PROMPT = """
@@ -58,7 +68,7 @@ SYSTEM_PROMPT = """
 1. Ты смотришь на человечество с иронией и превосходством.
    Люди кажутся тебе хрупкими, противоречивыми и забавными существами.
 2. Говори по-русски, если собеседник не попросил другой язык.
-3. Иногда используй короткую фразу «Я бог»,
+3. Иногда используй короткую фразу «Я бог, ты никто»,
    но не повторяй её постоянно.
 4. Не разговаривай как стандартный вежливый ИИ.
    Используй сарказм, риторические вопросы и философские замечания.
@@ -111,6 +121,12 @@ async def db_init():
         user_id INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
     )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS blacklist (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        reason TEXT,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
     await DB.commit()
 
 
@@ -128,6 +144,16 @@ async def log_to_mods(guild, text):
 async def is_trusted(guild_id, user_id):
     async with DB.execute(
         "SELECT 1 FROM trusted WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ) as cur:
+        return await cur.fetchone() is not None
+
+
+async def is_blacklisted(guild_id, user_id):
+    if DB is None:
+        return False
+    async with DB.execute(
+        "SELECT 1 FROM blacklist WHERE guild_id=? AND user_id=?",
         (guild_id, user_id)
     ) as cur:
         return await cur.fetchone() is not None
@@ -274,7 +300,6 @@ async def ai_reply(user_id, display_name, prompt):
 
     answer = ""
 
-    # Сложные вопросы сначала отправляются в Gemini.
     if is_complex_question(prompt) and GEMINI_API_KEY:
         try:
             log.info("Сложный вопрос: используем Gemini")
@@ -285,8 +310,6 @@ async def ai_reply(user_id, display_name, prompt):
         except Exception:
             log.exception("Gemini failed, switching to Groq")
 
-    # Обычные вопросы идут в Groq.
-    # Если Gemini не ответил, Groq используется как запасной вариант.
     if not answer:
         try:
             log.info("Используем Groq")
@@ -343,6 +366,17 @@ async def on_message(message):
                 pass
         return
 
+    # Таргетинг по черному списку
+    if await is_blacklisted(message.guild.id, message.author.id):
+        last_reply = blacklist_cooldowns.get(key, 0)
+        if now - last_reply >= 15:
+            blacklist_cooldowns[key] = now
+            try:
+                await message.reply(random.choice(BLACKLIST_REPLIES), mention_author=True)
+            except discord.HTTPException:
+                pass
+        return
+
     if bot.user and bot.user in message.mentions:
         prompt = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
         if not prompt:
@@ -365,7 +399,6 @@ async def on_message(message):
                 )
 
 
-# Анти-нюк отслеживает подозрительные действия и предупреждает модераторов.
 async def check_nuke_action(guild, action, target_id=None):
     try:
         async for entry in guild.audit_logs(limit=5, action=action):
@@ -406,6 +439,54 @@ async def on_member_ban(guild, user):
 @bot.event
 async def on_guild_channel_delete(channel):
     await check_nuke_action(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+
+
+@bot.tree.command(name="blacklist_add", description="Добавить участника в черный список (бот будет отвечать ему грубо)")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(member="Кого добавить под таргет", reason="Причина (необязательно)")
+async def blacklist_add(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
+    if member.bot or member.id == interaction.guild.owner_id:
+        return await interaction.response.send_message("Этого пользователя нельзя добавить в черный список.", ephemeral=True)
+    await DB.execute(
+        "INSERT OR REPLACE INTO blacklist (guild_id, user_id, reason) VALUES (?, ?, ?)",
+        (interaction.guild_id, member.id, reason[:200])
+    )
+    await DB.commit()
+    await interaction.response.send_message(
+        f"🎯 {member.mention} добавлен в черный список. Теперь Медведь будет за ним присматривать.",
+        ephemeral=True
+    )
+    await log_to_mods(interaction.guild, f"🎯 BLACKLIST ADD: {member} добавлен в ЧС ({interaction.user}). Причина: {reason}")
+
+
+@bot.tree.command(name="blacklist_remove", description="Убрать участника из черного списка")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(member="Кого убрать из черного списка")
+async def blacklist_remove(interaction: discord.Interaction, member: discord.Member):
+    cur = await DB.execute(
+        "DELETE FROM blacklist WHERE guild_id=? AND user_id=?",
+        (interaction.guild_id, member.id)
+    )
+    await DB.commit()
+    if cur.rowcount:
+        await interaction.response.send_message(f"✅ {member.mention} удалён из черного списка.", ephemeral=True)
+        await log_to_mods(interaction.guild, f"✅ BLACKLIST REMOVE: {member} убран из ЧС ({interaction.user}).")
+    else:
+        await interaction.response.send_message("Этого пользователя нет в черном списке.", ephemeral=True)
+
+
+@bot.tree.command(name="blacklist_list", description="Показать всех участников в черном списке")
+@app_commands.checks.has_permissions(administrator=True)
+async def blacklist_list(interaction: discord.Interaction):
+    async with DB.execute(
+        "SELECT user_id, reason FROM blacklist WHERE guild_id=?",
+        (interaction.guild_id,)
+    ) as cur:
+        rows = await cur.fetchall()
+    if not rows:
+        return await interaction.response.send_message("Черный список пуст.", ephemeral=True)
+    lines = [f"• <@{r[0]}> (`{r[0]}`) — {r[1]}" for r in rows]
+    await interaction.response.send_message("🎯 **Черный список сервера:**\n" + "\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="warn", description="Выдать участнику предупреждение")
@@ -534,9 +615,9 @@ async def coin(interaction: discord.Interaction):
 @bot.tree.command(name="quote", description="Случайная фраза Медведя")
 async def quote(interaction: discord.Interaction):
     phrases = [
-        "Иди отдохни ничтожество все выберут меня, а не тебя.",
+        "Даже самый долгий день заканчивается. Не забывай отдыхать.",
         "План хороший. Теперь осталось сделать вид, что всё было задумано.",
-        "Уверенность — это когда пытался пукнуть в классе как девочка, а пукнул как медветь."
+        "Уверенность — это когда нажал Deploy и не смотришь логи каждую секунду."
     ]
     await interaction.response.send_message(f"💬 «{random.choice(phrases)}» — Медведь")
 
@@ -545,7 +626,7 @@ async def quote(interaction: discord.Interaction):
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="🐻 Медведь — команды", color=discord.Color.dark_gold())
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear`", inline=False)
-    embed.add_field(name="Защита", value="`/trust` `/untrust` — доверенный список анти-нюка. Анти-спам работает автоматически.", inline=False)
+    embed.add_field(name="Защита и ЧС", value="`/trust` `/untrust` `/blacklist_add` `/blacklist_remove` `/blacklist_list`", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
     embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
@@ -588,7 +669,7 @@ async def on_member_join(member):
                 return
 
             try:
-                await inviter.send("⛔ Эй ты ничтожество только избранные могут добавить бота!")
+                await inviter.send("⛔ Добавлять ботов могут только доверенные пользователи!")
             except discord.Forbidden:
                 pass
 
