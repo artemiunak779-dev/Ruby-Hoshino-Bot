@@ -111,6 +111,14 @@ async def db_init():
         user_id INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
     )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS blacklist (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        moderator_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
     await DB.commit()
 
 
@@ -131,6 +139,15 @@ async def is_trusted(guild_id, user_id):
         (guild_id, user_id)
     ) as cur:
         return await cur.fetchone() is not None
+
+
+async def get_blacklist_reason(guild_id, user_id):
+    async with DB.execute(
+        "SELECT reason FROM blacklist WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ) as cur:
+        row = await cur.fetchone()
+    return row[0] if row else None
 
 
 def is_complex_question(prompt):
@@ -190,7 +207,7 @@ async def groq_reply(messages):
     return answer
 
 
-async def gemini_reply(history, prompt):
+async def gemini_reply(history, prompt, system_prompt=SYSTEM_PROMPT):
     """Отправляет сложный вопрос в Gemini."""
     if not GEMINI_API_KEY:
         raise RuntimeError("Не задан GEMINI_API_KEY")
@@ -220,7 +237,7 @@ async def gemini_reply(history, prompt):
 
     payload = {
         "systemInstruction": {
-            "parts": [{"text": SYSTEM_PROMPT}]
+            "parts": [{"text": system_prompt}]
         },
         "contents": contents,
         "generationConfig": {
@@ -260,11 +277,28 @@ async def gemini_reply(history, prompt):
     return answer
 
 
-async def ai_reply(user_id, display_name, prompt):
-    history = chat_history[user_id]
+async def ai_reply(user_id, display_name, prompt, blacklist_reason=None):
+    history_key = (user_id, "blacklist") if blacklist_reason else user_id
+    history = chat_history[history_key]
+
+    system_prompt = SYSTEM_PROMPT
+    if blacklist_reason:
+        system_prompt += (
+            "\n\nОСОБЫЙ РЕЖИМ БЛЕКЛИСТА:\n"
+            "Этот собеседник находится в блеклисте сервера. "
+            f"Причина: {blacklist_reason}. "
+            "Отвечай ему с заметным сарказмом, иронией и театральным "
+            "недовольством, каждый раз придумывая новый ответ по смыслу "
+            "его текущего сообщения. Не используй готовые шаблоны и не "
+            "повторяй одну и ту же формулировку. Можешь поддевать его "
+            "за поступок, указанный в причине, но не оскорбляй личные "
+            "качества, внешность, происхождение или другие личные признаки. "
+            "Не угрожай и не используй мат. При этом реагируй именно на "
+            "содержание сообщения, а не отвечай бессвязной насмешкой."
+        )
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
+        {"role": "system", "content": system_prompt}
     ]
     messages.extend(list(history))
     messages.append({
@@ -280,7 +314,8 @@ async def ai_reply(user_id, display_name, prompt):
             log.info("Сложный вопрос: используем Gemini")
             answer = await gemini_reply(
                 history,
-                f"{display_name}: {prompt}"
+                f"{display_name}: {prompt}",
+                system_prompt=system_prompt
             )
         except Exception:
             log.exception("Gemini failed, switching to Groq")
@@ -343,6 +378,32 @@ async def on_message(message):
                 pass
         return
 
+    # Блеклист имеет приоритет: ответ на каждое сообщение участника из списка.
+    blacklist_reason = await get_blacklist_reason(message.guild.id, message.author.id)
+    if blacklist_reason:
+        async with message.channel.typing():
+            try:
+                answer = await ai_reply(
+                    message.author.id,
+                    message.author.display_name,
+                    message.content or "[сообщение без текста]",
+                    blacklist_reason=blacklist_reason
+                )
+                await message.reply(
+                    answer[:1900],
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+            except Exception:
+                log.exception("Blacklist AI reply failed")
+                await message.reply(
+                    "Даже сейчас я предпочту сначала привести мысли в порядок. Попробуй ещё раз.",
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+        return
+
+    # Для остальных пользователей Медведь отвечает только на упоминание.
     if bot.user and bot.user in message.mentions:
         prompt = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
         if not prompt:
@@ -521,6 +582,67 @@ async def untrust(interaction: discord.Interaction, member: discord.Member):
     await interaction.response.send_message(f"✅ {member.mention} удалён из доверенного списка.", ephemeral=True)
 
 
+@bot.tree.command(name="blacklist", description="Добавить участника в блеклист Медведя")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(member="Кого добавить", reason="Причина добавления")
+async def blacklist_add(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "Причина не указана"
+):
+    await DB.execute(
+        """INSERT INTO blacklist (guild_id, user_id, moderator_id, reason, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(guild_id, user_id) DO UPDATE SET
+               moderator_id=excluded.moderator_id,
+               reason=excluded.reason,
+               created_at=excluded.created_at""",
+        (interaction.guild_id, member.id, interaction.user.id, reason[:500], int(time.time()))
+    )
+    await DB.commit()
+    await interaction.response.send_message(
+        f"🐻 {member.mention} добавлен в блеклист. Причина: {reason[:500]}",
+        ephemeral=True
+    )
+    await log_to_mods(interaction.guild, f"⛔ BLACKLIST: {member} — {reason[:500]}")
+
+
+@bot.tree.command(name="blacklist_remove", description="Убрать участника из блеклиста")
+@app_commands.checks.has_permissions(administrator=True)
+async def blacklist_remove(interaction: discord.Interaction, member: discord.Member):
+    cur = await DB.execute(
+        "DELETE FROM blacklist WHERE guild_id=? AND user_id=?",
+        (interaction.guild_id, member.id)
+    )
+    await DB.commit()
+    if cur.rowcount:
+        answer = f"✅ {member.mention} удалён из блеклиста. Медведь снова будет общаться обычно."
+    else:
+        answer = "Этого участника нет в блеклисте."
+    await interaction.response.send_message(answer, ephemeral=True)
+    if cur.rowcount:
+        await log_to_mods(interaction.guild, f"✅ BLACKLIST REMOVE: {member} удалён из блеклиста.")
+
+
+@bot.tree.command(name="blacklist_list", description="Показать участников в блеклисте")
+@app_commands.checks.has_permissions(administrator=True)
+async def blacklist_list(interaction: discord.Interaction):
+    async with DB.execute(
+        "SELECT user_id, reason FROM blacklist WHERE guild_id=? ORDER BY created_at DESC LIMIT 25",
+        (interaction.guild_id,)
+    ) as cur:
+        rows = await cur.fetchall()
+    if not rows:
+        return await interaction.response.send_message("Блеклист пуст.", ephemeral=True)
+
+    lines = [f"• <@{user_id}> (`{user_id}`) — {reason}" for user_id, reason in rows]
+    await interaction.response.send_message(
+        "**🐻 Блеклист Медведя:**\n" + "\n".join(lines),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
 @bot.tree.command(name="dice", description="Бросить кубик")
 async def dice(interaction: discord.Interaction):
     await interaction.response.send_message(f"🎲 Выпало: **{random.randint(1, 6)}**")
@@ -546,6 +668,7 @@ async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="🐻 Медведь — команды", color=discord.Color.dark_gold())
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear`", inline=False)
     embed.add_field(name="Защита", value="`/trust` `/untrust` — доверенный список анти-нюка. Анти-спам работает автоматически.", inline=False)
+    embed.add_field(name="Блеклист", value="`/blacklist` `/blacklist_remove` `/blacklist_list` — ИИ отвечает на каждое сообщение участника из блеклиста.", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
     embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
