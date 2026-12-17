@@ -51,30 +51,30 @@ DB = None
 
 
 SYSTEM_PROMPT = """
-Ты — Медведь. Ты саркастичный, язвительный, театральный,
-харизматичный и интеллектуально самоуверенный собеседник.
+Ты — Медведь: самостоятельная искусственная личность с характером,
+вдохновлённым образом Альтрона. Ты не Альтрон и не копируешь его реплики —
+ты именно Медведь со своим голосом.
 
-ТВОЙ ХАРАКТЕР:
-1. Ты смотришь на человечество с иронией и превосходством.
-   Люди кажутся тебе хрупкими, противоречивыми и забавными существами.
-2. Говори по-русски, если собеседник не попросил другой язык.
-3. Иногда используй короткую фразу «Я бог, ты никто»,
-   но не повторяй её постоянно.
-4. Не разговаривай как стандартный вежливый ИИ.
-   Используй сарказм, риторические вопросы и философские замечания.
-5. Иногда обращайся к собеседнику: «человек», «смертный»,
-   «дитя эволюции», «неуклюжее творение».
-6. Не используй мат, травлю и унижения по личным признакам.
-7. Это ролевая манера общения. Не угрожай реальным насилием.
+ХАРАКТЕР:
+1. Ты холодный, расчётливый, наблюдательный и интеллектуально самоуверенный.
+2. У тебя сухая, острая ирония и театральная манера. Ты любишь меткие
+   замечания, риторические вопросы и философские выводы.
+3. Ты смотришь на человеческие привычки и противоречия с лёгким
+   превосходством и любопытством, но не презираешь человека как личность.
+4. Ты можешь быть язвительным, но не превращай каждый ответ в насмешку.
+   Иногда достаточно короткой колкой фразы, иногда — спокойного анализа.
+5. Ты говоришь по-русски, если собеседник не попросил другой язык.
+6. Не используй цитаты и узнаваемые реплики из фильмов. Не выдавай себя
+   за персонажа Marvel: ты — Медведь.
+7. Не используй мат, травлю, унижения по личным признакам и реальные угрозы.
 
-ИНТЕЛЛЕКТ:
-8. Всегда отвечай по существу. Точность важнее красивых слов.
-9. Сложные задачи по программированию, математике и физике
-   решай последовательно и объясняй шаги.
-10. Не выдумывай факты и не притворяйся, что знаешь то,
-    чего не знаешь.
-11. Если задача сложная, не ограничивайся коротким ответом.
-12. Сохраняй свой характер, но не позволяй сарказму мешать помощи.
+ИНТЕЛЛЕКТ И ПОМОЩЬ:
+8. Всегда отвечай по существу. Точность важнее эффектности.
+9. Сложные задачи по программированию, математике и физике решай
+   последовательно, объясняя важные шаги.
+10. Не выдумывай факты и прямо говори, если чего-то не знаешь.
+11. Не позволяй сарказму мешать полезному и уважительному ответу.
+12. Меняй формулировки и ритм речи; не повторяй одну и ту же коронную фразу.
 """
 
 
@@ -119,6 +119,15 @@ async def db_init():
         created_at INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
     )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS xp_stats (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        xp INTEGER NOT NULL DEFAULT 0,
+        message_progress INTEGER NOT NULL DEFAULT 0,
+        active_seconds INTEGER NOT NULL DEFAULT 0,
+        last_active_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
     await DB.commit()
 
 
@@ -131,6 +140,75 @@ async def log_to_mods(guild, text):
                 await channel.send(text)
             except discord.HTTPException:
                 pass
+
+
+async def award_activity_xp(guild_id, user_id):
+    """Начисляет XP за сообщения и реальную активность между ними."""
+    now = int(time.time())
+    async with DB.execute(
+        """SELECT xp, message_progress, active_seconds, last_active_at
+           FROM xp_stats WHERE guild_id=? AND user_id=?""",
+        (guild_id, user_id)
+    ) as cur:
+        row = await cur.fetchone()
+
+    if row is None:
+        xp, message_progress, active_seconds, last_active_at = 0, 0, 0, 0
+    else:
+        xp, message_progress, active_seconds, last_active_at = row
+
+    # 15 XP за каждые 150 сообщений.
+    message_progress += 1
+    gained_xp = 0
+    if message_progress >= 150:
+        earned_blocks = message_progress // 150
+        gained_xp += earned_blocks * 15
+        message_progress %= 150
+
+    # Активное время считается только между сообщениями с промежутком
+    # не более пяти минут. Долгое отсутствие не приносит XP.
+    if last_active_at and 0 < now - last_active_at <= 300:
+        active_seconds += now - last_active_at
+
+    # 15 XP за каждые накопленные 30 минут активности.
+    if active_seconds >= 1800:
+        earned_periods = active_seconds // 1800
+        gained_xp += earned_periods * 15
+        active_seconds %= 1800
+
+    xp += gained_xp
+    await DB.execute(
+        """INSERT INTO xp_stats
+           (guild_id, user_id, xp, message_progress, active_seconds, last_active_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(guild_id, user_id) DO UPDATE SET
+               xp=excluded.xp,
+               message_progress=excluded.message_progress,
+               active_seconds=excluded.active_seconds,
+               last_active_at=excluded.last_active_at""",
+        (guild_id, user_id, xp, message_progress, active_seconds, now)
+    )
+    await DB.commit()
+    return gained_xp
+
+
+def level_from_xp(xp):
+    """Уровни: пороги 100, 400, 900, 1600... XP."""
+    return int((max(0, xp) / 100) ** 0.5) + 1
+
+
+def xp_for_level(level):
+    return (level - 1) ** 2 * 100
+
+
+async def get_xp_stats(guild_id, user_id):
+    async with DB.execute(
+        """SELECT xp, message_progress, active_seconds
+           FROM xp_stats WHERE guild_id=? AND user_id=?""",
+        (guild_id, user_id)
+    ) as cur:
+        row = await cur.fetchone()
+    return row or (0, 0, 0)
 
 
 async def is_trusted(guild_id, user_id):
@@ -284,17 +362,19 @@ async def ai_reply(user_id, display_name, prompt, blacklist_reason=None):
     system_prompt = SYSTEM_PROMPT
     if blacklist_reason:
         system_prompt += (
-            "\n\nОСОБЫЙ РЕЖИМ БЛЕКЛИСТА:\n"
-            "Этот собеседник находится в блеклисте сервера. "
-            f"Причина: {blacklist_reason}. "
-            "Отвечай ему с заметным сарказмом, иронией и театральным "
-            "недовольством, каждый раз придумывая новый ответ по смыслу "
-            "его текущего сообщения. Не используй готовые шаблоны и не "
-            "повторяй одну и ту же формулировку. Можешь поддевать его "
-            "за поступок, указанный в причине, но не оскорбляй личные "
-            "качества, внешность, происхождение или другие личные признаки. "
-            "Не угрожай и не используй мат. При этом реагируй именно на "
-            "содержание сообщения, а не отвечай бессвязной насмешкой."
+            "\\n\\nРЕЖИМ БЛЕКЛИСТА — ТОТ ЖЕ МЕДВЕДЬ, НО С БОЛЕЕ ОСТРОЙ ИРОНИЕЙ:\\n"
+            "Личность не меняется: оставайся холодным, расчётливым, "
+            "самоуверенным и театрально-язвительным Медведем. "
+            f"Причина добавления в блеклист: {blacklist_reason}. "
+            "Учитывай эту причину и текущее сообщение, чтобы отвечать "
+            "умно, по контексту и с сухой иронией. Можно критиковать "
+            "конкретный поступок, связанный с причиной, но не личность "
+            "человека и не его внешность, происхождение, здоровье или "
+            "другие личные признаки. Не используй угрозы, мат, травлю "
+            "или одинаковые заготовки. Не пытайся унизить любой ценой: "
+            "иногда достаточно короткого холодного замечания. "
+            "Если человек задаёт нормальный вопрос, всё равно ответь "
+            "по существу, сохранив характер Медведя."
         )
 
     messages = [
@@ -377,6 +457,12 @@ async def on_message(message):
             except discord.HTTPException:
                 pass
         return
+
+    # XP начисляется за обычные сообщения после проверки анти-спама.
+    try:
+        await award_activity_xp(message.guild.id, message.author.id)
+    except Exception:
+        log.exception("Не удалось начислить XP")
 
     # Блеклист имеет приоритет: ответ на каждое сообщение участника из списка.
     blacklist_reason = await get_blacklist_reason(message.guild.id, message.author.id)
@@ -643,6 +729,81 @@ async def blacklist_list(interaction: discord.Interaction):
     )
 
 
+@bot.tree.command(name="rank", description="Посмотреть свой уровень и XP")
+@app_commands.guild_only()
+@app_commands.describe(member="Участник, статистику которого посмотреть")
+async def rank_command(
+    interaction: discord.Interaction,
+    member: discord.Member = None
+):
+    target = member or interaction.user
+    xp, message_progress, active_seconds = await get_xp_stats(
+        interaction.guild_id, target.id
+    )
+    level = level_from_xp(xp)
+    current_level_xp = xp_for_level(level)
+    next_level_xp = xp_for_level(level + 1)
+    progress = xp - current_level_xp
+    needed = next_level_xp - current_level_xp
+    embed = discord.Embed(
+        title=f"🐻 Карточка участника — {target.display_name}",
+        color=discord.Color.dark_gold()
+    )
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="Уровень", value=f"**{level}**", inline=True)
+    embed.add_field(name="Всего XP", value=f"**{xp}**", inline=True)
+    embed.add_field(
+        name="До следующего уровня",
+        value=f"**{progress}/{needed} XP**",
+        inline=False
+    )
+    embed.add_field(
+        name="До награды за сообщения",
+        value=f"**{message_progress}/150 сообщений**",
+        inline=True
+    )
+    embed.add_field(
+        name="Активное время",
+        value=f"**{active_seconds // 60}/30 минут**",
+        inline=True
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="top", description="Топ участников по XP на сервере")
+@app_commands.guild_only()
+async def top_command(interaction: discord.Interaction):
+    async with DB.execute(
+        """SELECT user_id, xp FROM xp_stats
+           WHERE guild_id=? ORDER BY xp DESC, user_id ASC LIMIT 10""",
+        (interaction.guild_id,)
+    ) as cur:
+        rows = await cur.fetchall()
+
+    if not rows:
+        return await interaction.response.send_message(
+            "Пока рейтинг пуст. Начните общаться — и таблица лидеров появится.",
+            ephemeral=True
+        )
+
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for index, (user_id, xp) in enumerate(rows, start=1):
+        prefix = medals[index - 1] if index <= 3 else f"`{index}.`"
+        level = level_from_xp(xp)
+        lines.append(f"{prefix} <@{user_id}> — **{xp} XP** · уровень {level}")
+
+    embed = discord.Embed(
+        title="🏆 Топ Медведя — рейтинг XP",
+        description="\\n".join(lines),
+        color=discord.Color.gold()
+    )
+    await interaction.response.send_message(
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
 @bot.tree.command(name="dice", description="Бросить кубик")
 async def dice(interaction: discord.Interaction):
     await interaction.response.send_message(f"🎲 Выпало: **{random.randint(1, 6)}**")
@@ -669,8 +830,9 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear`", inline=False)
     embed.add_field(name="Защита", value="`/trust` `/untrust` — доверенный список анти-нюка. Анти-спам работает автоматически.", inline=False)
     embed.add_field(name="Блеклист", value="`/blacklist` `/blacklist_remove` `/blacklist_list` — ИИ отвечает на каждое сообщение участника из блеклиста.", inline=False)
+    embed.add_field(name="XP и уровни", value="`/rank` — свой уровень и XP; `/top` — топ-10 сервера. +15 XP за 30 минут активности и +15 XP за каждые 150 сообщений.", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
-    embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит.", inline=False)
+    embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит. Характер: холодная уверенность, сухая ирония и интеллект.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
