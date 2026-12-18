@@ -12,7 +12,7 @@ import aiohttp
 import aiosqlite
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("medved")
@@ -45,8 +45,6 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=4))
 nuke_history = defaultdict(lambda: deque())
-nuke_seen = set()
-voice_sessions = {}
 DB = None
 
 
@@ -131,6 +129,10 @@ async def db_init():
         created_at INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
     )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS guild_settings (
+        guild_id INTEGER PRIMARY KEY,
+        rage INTEGER NOT NULL DEFAULT 1
+    )""")
     await DB.execute("""CREATE TABLE IF NOT EXISTS xp_stats (
         guild_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
@@ -140,32 +142,13 @@ async def db_init():
         last_active_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id)
     )""")
-    await DB.execute("""CREATE TABLE IF NOT EXISTS voice_sessions (
-        guild_id INTEGER NOT NULL,
-        user_id INTEGER NOT NULL,
-        started_at INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, user_id)
-    )""")
-    await DB.execute("""CREATE TABLE IF NOT EXISTS guild_settings (
-        guild_id INTEGER PRIMARY KEY,
-        rage INTEGER NOT NULL DEFAULT 3
-    )""")
     await DB.commit()
-    # Восстанавливаем голосовые сессии после перезапуска бота.
-    async with DB.execute("SELECT guild_id, user_id, started_at FROM voice_sessions") as cur:
-        for guild_id, user_id, started_at in await cur.fetchall():
-            voice_sessions[(guild_id, user_id)] = started_at
 
 
 async def log_to_mods(guild, text):
     channel_id = os.getenv("MOD_LOG_CHANNEL_ID")
     if channel_id:
-        try:
-            parsed_channel_id = int(channel_id)
-        except ValueError:
-            log.error("MOD_LOG_CHANNEL_ID must be an integer")
-            return
-        channel = guild.get_channel(parsed_channel_id)
+        channel = guild.get_channel(int(channel_id))
         if channel:
             try:
                 await channel.send(text)
@@ -173,48 +156,54 @@ async def log_to_mods(guild, text):
                 pass
 
 
-async def award_message_xp(guild_id, user_id):
-    """+15 XP за каждые 150 обычных сообщений."""
+async def award_activity_xp(guild_id, user_id):
+    """Начисляет XP за сообщения и реальную активность между ними."""
+    now = int(time.time())
     async with DB.execute(
-        "SELECT xp, message_progress FROM xp_stats WHERE guild_id=? AND user_id=?",
+        """SELECT xp, message_progress, active_seconds, last_active_at
+           FROM xp_stats WHERE guild_id=? AND user_id=?""",
         (guild_id, user_id)
     ) as cur:
         row = await cur.fetchone()
-    xp, progress = row if row else (0, 0)
-    progress += 1
-    gained = (progress // 150) * 15
-    progress %= 150
-    xp += gained
+
+    if row is None:
+        xp, message_progress, active_seconds, last_active_at = 0, 0, 0, 0
+    else:
+        xp, message_progress, active_seconds, last_active_at = row
+
+    # 15 XP за каждые 150 сообщений.
+    message_progress += 1
+    gained_xp = 0
+    if message_progress >= 150:
+        earned_blocks = message_progress // 150
+        gained_xp += earned_blocks * 15
+        message_progress %= 150
+
+    # Активное время считается только между сообщениями с промежутком
+    # не более пяти минут. Долгое отсутствие не приносит XP.
+    if last_active_at and 0 < now - last_active_at <= 300:
+        active_seconds += now - last_active_at
+
+    # 15 XP за каждые накопленные 30 минут активности.
+    if active_seconds >= 1800:
+        earned_periods = active_seconds // 1800
+        gained_xp += earned_periods * 15
+        active_seconds %= 1800
+
+    xp += gained_xp
     await DB.execute(
-        """INSERT INTO xp_stats (guild_id,user_id,xp,message_progress)
-           VALUES (?,?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET
-           xp=excluded.xp,message_progress=excluded.message_progress""",
-        (guild_id, user_id, xp, progress)
+        """INSERT INTO xp_stats
+           (guild_id, user_id, xp, message_progress, active_seconds, last_active_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(guild_id, user_id) DO UPDATE SET
+               xp=excluded.xp,
+               message_progress=excluded.message_progress,
+               active_seconds=excluded.active_seconds,
+               last_active_at=excluded.last_active_at""",
+        (guild_id, user_id, xp, message_progress, active_seconds, now)
     )
     await DB.commit()
-    return gained
-
-
-async def award_voice_xp(guild_id, user_id, seconds):
-    """+15 XP за каждые полные 30 минут в голосовом канале."""
-    if seconds < 1800:
-        return 0
-    periods = seconds // 1800
-    gained = periods * 15
-    await DB.execute(
-        """INSERT INTO xp_stats (guild_id,user_id,xp)
-           VALUES (?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET
-           xp=xp+excluded.xp""",
-        (guild_id, user_id, gained)
-    )
-    await DB.commit()
-    return gained
-
-
-async def get_rage(guild_id):
-    async with DB.execute("SELECT rage FROM guild_settings WHERE guild_id=?", (guild_id,)) as cur:
-        row = await cur.fetchone()
-    return row[0] if row else 3
+    return gained_xp
 
 
 def level_from_xp(xp):
@@ -380,11 +369,23 @@ async def gemini_reply(history, prompt, system_prompt=SYSTEM_PROMPT):
     return answer
 
 
-async def ai_reply(user_id, display_name, prompt, guild_id=None, blacklist_reason=None):
+async def ai_reply(user_id, display_name, prompt, blacklist_reason=None, guild_id=None):
     history_key = (user_id, "blacklist") if blacklist_reason else user_id
     history = chat_history[history_key]
 
     system_prompt = SYSTEM_PROMPT
+    if guild_id is not None:
+        async with DB.execute("SELECT rage FROM guild_settings WHERE guild_id=?", (guild_id,)) as cur:
+            rage_row = await cur.fetchone()
+        rage_level = rage_row[0] if rage_row else 1
+        rage_styles = {
+            1: "Спокойная уверенность, мягкая ирония.",
+            2: "Заметная язвительность и сухой сарказм, без грубости.",
+            3: "Резкая театральная самоуверенность и колкие замечания по существу.",
+            4: "Очень язвительный и властный тон, но без мата, угроз и личных оскорблений.",
+            5: "Максимально драматичная и ледяная словесная язвительность; критикуй только слова и поступки, не личность."
+        }
+        system_prompt += f"\n\nТЕКУЩАЯ ЯРОСТЬ: {rage_level}/5. {rage_styles[rage_level]}"
     if blacklist_reason:
         system_prompt += (
             "\n\nОСОБЫЙ РЕЖИМ БЛЕКЛИСТА — МАКСИМАЛЬНО ЖЁСТКИЙ ХАРАКТЕР МЕДВЕДЯ:\n"
@@ -405,13 +406,6 @@ async def ai_reply(user_id, display_name, prompt, guild_id=None, blacklist_reaso
             "мат или нападки на внешность, происхождение, пол, здоровье и "
             "другие личные признаки. Не повторяй один и тот же шаблон. "
             "Не смягчай характер без причины, но всегда отвечай по смыслу."
-        )
-    if guild_id is not None and DB is not None:
-        rage_level = await get_rage(guild_id)
-        system_prompt += (
-            f"\n\nУРОВЕНЬ ЯРОСТИ: {rage_level}/5. "
-            "Меняй степень резкости и театральной язвительности в соответствии с числом. "
-            "Даже на уровне 5 не используй мат, угрозы или унижения по личным признакам."
         )
     system_prompt += (
         "\n\nПРИОРИТЕТ ТЕКУЩЕГО СООБЩЕНИЯ: последнее сообщение пользователя — "
@@ -469,90 +463,11 @@ async def on_ready():
     try:
         if DB is None:
             await db_init()
-        for guild in bot.guilds:
-            for voice in guild.voice_channels:
-                for member in voice.members:
-                    if not member.bot:
-                        key = (guild.id, member.id)
-                        if key not in voice_sessions:
-                            started = int(time.time())
-                            voice_sessions[key] = started
-                            await DB.execute(
-                                "INSERT OR REPLACE INTO voice_sessions VALUES (?,?,?)",
-                                (guild.id, member.id, started)
-                            )
-        await DB.commit()
         await bot.tree.sync()
-        if not voice_xp_tick.is_running():
-            voice_xp_tick.start()
         log.info("Slash commands synced.")
     except Exception:
         log.exception("Startup initialization or command sync failed")
     log.info("Logged in as %s", bot.user)
-
-
-@tasks.loop(minutes=1)
-async def voice_xp_tick():
-    if DB is None:
-        return
-    now = int(time.time())
-    async with DB.execute("SELECT guild_id,user_id,started_at FROM voice_sessions") as cur:
-        rows = await cur.fetchall()
-    for guild_id, user_id, started_at in rows:
-        guild = bot.get_guild(guild_id)
-        member = guild.get_member(user_id) if guild else None
-        if not member or not member.voice or not member.voice.channel:
-            continue
-        periods = max(0, (now - started_at) // 1800)
-        if periods:
-            gained = await award_voice_xp(guild_id, user_id, periods * 1800)
-            new_started = started_at + periods * 1800
-            voice_sessions[(guild_id, user_id)] = new_started
-            await DB.execute(
-                "UPDATE voice_sessions SET started_at=? WHERE guild_id=? AND user_id=?",
-                (new_started, guild_id, user_id)
-            )
-            await DB.commit()
-            if gained:
-                await log_to_mods(guild, f"🎧 {member.mention} получил **{gained} XP** за 30-минутные интервалы в голосовом канале.")
-
-
-@voice_xp_tick.before_loop
-async def before_voice_xp_tick():
-    await bot.wait_until_ready()
-
-
-@bot.event
-async def on_voice_state_update(member, before, after):
-    if member.bot or DB is None:
-        return
-    key = (member.guild.id, member.id)
-    joined_voice = before.channel is None and after.channel is not None
-    left_voice = before.channel is not None and after.channel is None
-    if joined_voice:
-        started = int(time.time())
-        voice_sessions[key] = started
-        await DB.execute(
-            "INSERT OR REPLACE INTO voice_sessions VALUES (?,?,?)",
-            (member.guild.id, member.id, started)
-        )
-        await DB.commit()
-    elif left_voice:
-        started = voice_sessions.pop(key, None)
-        if started is None:
-            async with DB.execute(
-                "SELECT started_at FROM voice_sessions WHERE guild_id=? AND user_id=?",
-                key
-            ) as cur:
-                row = await cur.fetchone()
-            started = row[0] if row else int(time.time())
-        await DB.execute(
-            "DELETE FROM voice_sessions WHERE guild_id=? AND user_id=?", key
-        )
-        await DB.commit()
-        gained = await award_voice_xp(member.guild.id, member.id, max(0, int(time.time()) - started))
-        if gained:
-            await log_to_mods(member.guild, f"🎧 {member.mention} получил **{gained} XP** за время в голосовом канале.")
 
 
 @bot.event
@@ -581,7 +496,7 @@ async def on_message(message):
 
     # XP начисляется за обычные сообщения после проверки анти-спама.
     try:
-        await award_message_xp(message.guild.id, message.author.id)
+        await award_activity_xp(message.guild.id, message.author.id)
     except Exception:
         log.exception("Не удалось начислить XP")
 
@@ -594,8 +509,8 @@ async def on_message(message):
                     message.author.id,
                     message.author.display_name,
                     message.content or "[сообщение без текста]",
-                    guild_id=message.guild.id,
-                    blacklist_reason=blacklist_reason
+                    blacklist_reason=blacklist_reason,
+                    guild_id=message.guild.id
                 )
                 await message.reply(
                     answer[:1900],
@@ -638,17 +553,9 @@ async def on_message(message):
 # Анти-нюк отслеживает подозрительные действия и предупреждает модераторов.
 async def check_nuke_action(guild, action, target_id=None):
     try:
-        async for entry in guild.audit_logs(limit=10, action=action):
+        async for entry in guild.audit_logs(limit=5, action=action):
             if time.time() - entry.created_at.timestamp() > 15:
                 continue
-            if target_id is not None and (not entry.target or entry.target.id != target_id):
-                continue
-            if entry.id in nuke_seen:
-                return
-            nuke_seen.add(entry.id)
-            if len(nuke_seen) > 5000:
-                nuke_seen.clear()
-                nuke_seen.add(entry.id)
             actor = entry.user
             if not actor or actor.id == (bot.user.id if bot.user else 0):
                 return
@@ -686,18 +593,8 @@ async def on_guild_channel_delete(channel):
     await check_nuke_action(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
 
 
-@bot.event
-async def on_member_remove(member):
-    # Audit-log event distinguishes a kick from an ordinary leave.
-    await check_nuke_action(member.guild, discord.AuditLogAction.kick, member.id)
-
-
-@bot.event
-async def on_guild_role_delete(role):
-    await check_nuke_action(role.guild, discord.AuditLogAction.role_delete, role.id)
-
-
 @bot.tree.command(name="warn", description="Выдать участнику предупреждение")
+@app_commands.default_permissions(manage_messages=True)
 @app_commands.checks.has_permissions(manage_messages=True)
 @app_commands.describe(member="Кому выдать предупреждение", reason="Причина")
 async def warn(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
@@ -714,30 +611,22 @@ async def warn(interaction: discord.Interaction, member: discord.Member, reason:
 
 
 @bot.tree.command(name="warnings", description="Посмотреть предупреждения участника")
+@app_commands.default_permissions(manage_messages=True)
 @app_commands.checks.has_permissions(manage_messages=True)
 async def warnings(interaction: discord.Interaction, member: discord.Member):
     async with DB.execute(
-        "SELECT id, reason, created_at FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC",
+        "SELECT id, reason, created_at FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 10",
         (interaction.guild_id, member.id)
     ) as cur:
         rows = await cur.fetchall()
     if not rows:
         return await interaction.response.send_message("У этого участника нет предупреждений.", ephemeral=True)
     lines = [f"**#{r[0]}** — {r[1]} (<t:{r[2]}:R>)" for r in rows]
-    chunks, current = [], f"Предупреждения {member.mention}:\n"
-    for line in lines:
-        if len(current) + len(line) + 1 > 1900:
-            chunks.append(current)
-            current = ""
-        current += line + "\n"
-    if current:
-        chunks.append(current)
-    await interaction.response.send_message(chunks[0], ephemeral=True)
-    for chunk in chunks[1:]:
-        await interaction.followup.send(chunk, ephemeral=True)
+    await interaction.response.send_message(f"Предупреждения {member.mention}:\n" + "\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="removewarn", description="Снять предупреждение по его номеру")
+@app_commands.default_permissions(manage_messages=True)
 @app_commands.checks.has_permissions(manage_messages=True)
 async def removewarn(interaction: discord.Interaction, member: discord.Member, warning_id: int):
     cur = await DB.execute(
@@ -752,6 +641,7 @@ async def removewarn(interaction: discord.Interaction, member: discord.Member, w
 
 
 @bot.tree.command(name="ban", description="Забанить участника")
+@app_commands.default_permissions(ban_members=True)
 @app_commands.checks.has_permissions(ban_members=True)
 async def ban(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
     await member.ban(reason=f"{interaction.user}: {reason}")
@@ -760,18 +650,19 @@ async def ban(interaction: discord.Interaction, member: discord.Member, reason: 
 
 
 @bot.tree.command(name="unban", description="Снять бан по ID пользователя")
+@app_commands.default_permissions(ban_members=True)
 @app_commands.checks.has_permissions(ban_members=True)
 async def unban(interaction: discord.Interaction, user_id: str, reason: str = "Не указана"):
     try:
         user = await bot.fetch_user(int(user_id))
         await interaction.guild.unban(user, reason=f"{interaction.user}: {reason}")
         await interaction.response.send_message(f"✅ Бан пользователя {user} снят.", ephemeral=True)
-        await log_to_mods(interaction.guild, f"🔓 UNBAN: {user} — {reason}")
     except (ValueError, discord.NotFound):
         await interaction.response.send_message("Не удалось найти пользователя или его бан.", ephemeral=True)
 
 
 @bot.tree.command(name="kick", description="Исключить участника с сервера")
+@app_commands.default_permissions(kick_members=True)
 @app_commands.checks.has_permissions(kick_members=True)
 async def kick(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
     await member.kick(reason=f"{interaction.user}: {reason}")
@@ -780,6 +671,7 @@ async def kick(interaction: discord.Interaction, member: discord.Member, reason:
 
 
 @bot.tree.command(name="mute", description="Выдать тайм-аут участнику")
+@app_commands.default_permissions(moderate_members=True)
 @app_commands.checks.has_permissions(moderate_members=True)
 @app_commands.describe(minutes="Длительность в минутах (1–40320)", reason="Причина")
 async def mute(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 40320], reason: str = "Не указана"):
@@ -789,14 +681,15 @@ async def mute(interaction: discord.Interaction, member: discord.Member, minutes
 
 
 @bot.tree.command(name="unmute", description="Снять тайм-аут участнику")
+@app_commands.default_permissions(moderate_members=True)
 @app_commands.checks.has_permissions(moderate_members=True)
 async def unmute(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
     await member.timeout(None, reason=f"{interaction.user}: {reason}")
     await interaction.response.send_message(f"🔊 Мут с {member.mention} снят.", ephemeral=True)
-    await log_to_mods(interaction.guild, f"🔊 UNMUTE: {member} — {reason}")
 
 
 @bot.tree.command(name="clear", description="Удалить от 1 до 10 000 сообщений")
+@app_commands.default_permissions(manage_messages=True)
 @app_commands.checks.has_permissions(manage_messages=True)
 @app_commands.describe(amount="Количество сообщений для удаления (1–10 000)")
 async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 10000]):
@@ -829,61 +722,53 @@ async def clear(interaction: discord.Interaction, amount: app_commands.Range[int
 
 
 @bot.tree.command(name="trust", description="Добавить доверенного пользователя для анти-нюка")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def trust(interaction: discord.Interaction, member: discord.Member):
+    if interaction.guild is None or interaction.user.id != interaction.guild.owner_id:
+        return await interaction.response.send_message("⛔ Добавлять в доверенный список может только владелец сервера (аккаунт с коронкой).", ephemeral=True)
     await DB.execute("INSERT OR IGNORE INTO trusted (guild_id,user_id) VALUES (?,?)", (interaction.guild_id, member.id))
     await DB.commit()
     await interaction.response.send_message(f"✅ {member.mention} добавлен в доверенный список.", ephemeral=True)
 
 
 @bot.tree.command(name="untrust", description="Убрать пользователя из доверенного списка")
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.default_permissions(administrator=True)
 async def untrust(interaction: discord.Interaction, member: discord.Member):
+    if interaction.guild is None or interaction.user.id != interaction.guild.owner_id:
+        return await interaction.response.send_message("⛔ Убирать из доверенного списка может только владелец сервера (аккаунт с коронкой).", ephemeral=True)
     await DB.execute("DELETE FROM trusted WHERE guild_id=? AND user_id=?", (interaction.guild_id, member.id))
     await DB.commit()
     await interaction.response.send_message(f"✅ {member.mention} удалён из доверенного списка.", ephemeral=True)
 
 
-
-
-@bot.tree.command(name="trust_list", description="Показать весь доверенный список")
-@app_commands.checks.has_permissions(administrator=True)
+@bot.tree.command(name="trust_list", description="Показать доверенный список анти-нюка")
+@app_commands.default_permissions(administrator=True)
 async def trust_list(interaction: discord.Interaction):
-    async with DB.execute(
-        "SELECT user_id FROM trusted WHERE guild_id=? ORDER BY user_id", (interaction.guild_id,)
-    ) as cur:
+    if interaction.guild is None or not (interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.manage_guild):
+        return await interaction.response.send_message("⛔ Список доверенных доступен владельцу и модераторам с правом управления сервером.", ephemeral=True)
+    async with DB.execute("SELECT user_id FROM trusted WHERE guild_id=? ORDER BY user_id", (interaction.guild_id,)) as cur:
         rows = await cur.fetchall()
     if not rows:
         return await interaction.response.send_message("Доверенный список пуст.", ephemeral=True)
     lines = [f"• <@{row[0]}> (`{row[0]}`)" for row in rows]
-    chunks, current = [], "**🐻 Доверенный список:**\n"
-    for line in lines:
-        if len(current) + len(line) + 1 > 1900:
-            chunks.append(current)
-            current = ""
-        current += line + "\n"
-    if current:
-        chunks.append(current)
-    await interaction.response.send_message(chunks[0], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-    for chunk in chunks[1:]:
-        await interaction.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message("**🛡️ Доверенный список:**\n" + "\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.tree.command(name="rage", description="Установить уровень ярости Медведя от 1 до 5")
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(level="1 — спокойный, 5 — максимально язвительный")
+@bot.tree.command(name="rage", description="Установить ярость Медведя от 1 до 5 (только доверенные)")
+@app_commands.describe(level="Уровень ярости от 1 до 5")
 async def rage(interaction: discord.Interaction, level: app_commands.Range[int, 1, 5]):
+    if interaction.guild is None or not await is_trusted(interaction.guild_id, interaction.user.id):
+        return await interaction.response.send_message("⛔ Команда /rage доступна только участникам из доверенного списка.", ephemeral=True)
     await DB.execute(
-        "INSERT INTO guild_settings (guild_id, rage) VALUES (?, ?) "
-        "ON CONFLICT(guild_id) DO UPDATE SET rage=excluded.rage",
+        "INSERT INTO guild_settings (guild_id, rage) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET rage=excluded.rage",
         (interaction.guild_id, level)
     )
     await DB.commit()
-    await interaction.response.send_message(
-        f"🐻 Уровень ярости Медведя установлен: **{level}/5**.", ephemeral=True
-    )
+    await interaction.response.send_message(f"🐻 Уровень ярости Медведя установлен: **{level}/5**.", ephemeral=True)
+
 
 @bot.tree.command(name="blacklist", description="Добавить участника в блеклист Медведя")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(member="Кого добавить", reason="Причина добавления")
 async def blacklist_add(
@@ -909,6 +794,7 @@ async def blacklist_add(
 
 
 @bot.tree.command(name="blacklist_remove", description="Убрать участника из блеклиста")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def blacklist_remove(interaction: discord.Interaction, member: discord.Member):
     cur = await DB.execute(
@@ -926,10 +812,11 @@ async def blacklist_remove(interaction: discord.Interaction, member: discord.Mem
 
 
 @bot.tree.command(name="blacklist_list", description="Показать участников в блеклисте")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def blacklist_list(interaction: discord.Interaction):
     async with DB.execute(
-        "SELECT user_id, reason FROM blacklist WHERE guild_id=? ORDER BY created_at DESC",
+        "SELECT user_id, reason FROM blacklist WHERE guild_id=? ORDER BY created_at DESC LIMIT 25",
         (interaction.guild_id,)
     ) as cur:
         rows = await cur.fetchall()
@@ -937,17 +824,11 @@ async def blacklist_list(interaction: discord.Interaction):
         return await interaction.response.send_message("Блеклист пуст.", ephemeral=True)
 
     lines = [f"• <@{user_id}> (`{user_id}`) — {reason}" for user_id, reason in rows]
-    chunks, current = [], "**🐻 Блеклист Медведя:**\n"
-    for line in lines:
-        if len(current) + len(line) + 1 > 1900:
-            chunks.append(current)
-            current = ""
-        current += line + "\n"
-    if current:
-        chunks.append(current)
-    await interaction.response.send_message(chunks[0], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-    for chunk in chunks[1:]:
-        await interaction.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message(
+        "**🐻 Блеклист Медведя:**\n" + "\n".join(lines),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 @bot.tree.command(name="rank", description="Посмотреть свой уровень и XP")
@@ -984,9 +865,9 @@ async def rank_command(
         inline=True
     )
     embed.add_field(
-        name="До награды за голос",
-        value="**15 XP за каждые 30 минут в голосовом канале**",
-        inline=False
+        name="Активное время",
+        value=f"**{active_seconds // 60}/30 минут**",
+        inline=True
     )
     await interaction.response.send_message(embed=embed)
 
@@ -1016,7 +897,7 @@ async def top_command(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="🏆 Топ Медведя — рейтинг XP",
-        description="\n".join(lines),
+        description="\\n".join(lines),
         color=discord.Color.gold()
     )
     await interaction.response.send_message(
@@ -1045,13 +926,15 @@ async def quote(interaction: discord.Interaction):
     await interaction.response.send_message(f"💬 «{random.choice(phrases)}» — Медведь")
 
 
-@bot.tree.command(name="help", description="Показать список команд Медведя")
+@bot.tree.command(name="help", description="Показать список команд Медведя (только модерация)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="🐻 Медведь — команды", color=discord.Color.dark_gold())
     embed.add_field(name="Модерация", value="`/warn` `/warnings` `/removewarn` `/ban` `/unban` `/kick` `/mute` `/unmute` `/clear` — до 10 000 сообщений", inline=False)
-    embed.add_field(name="Защита", value="`/trust` `/untrust` `/trust_list` — доверенный список анти-нюка; `/rage` — ярость 1–5. Анти-спам работает автоматически.", inline=False)
+    embed.add_field(name="Защита", value="`/trust` `/untrust` `/trust_list` — доверенный список (добавлять и удалять может только владелец сервера); `/rage` — ярость 1–5, только для доверенных. Анти-спам работает автоматически.", inline=False)
     embed.add_field(name="Блеклист", value="`/blacklist` `/blacklist_remove` `/blacklist_list` — ИИ отвечает на каждое сообщение участника из блеклиста.", inline=False)
-    embed.add_field(name="XP и уровни", value="`/rank` — свой уровень и XP; `/top` — топ-10 сервера. +15 XP за каждые 30 минут в голосовом канале и +15 XP за каждые 150 сообщений.", inline=False)
+    embed.add_field(name="XP и уровни", value="`/rank` — свой уровень и XP; `/top` — топ-10 сервера. +15 XP за 30 минут активности и +15 XP за каждые 150 сообщений.", inline=False)
     embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
     embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит. Характер: холодная уверенность, сухая ирония и интеллект.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
@@ -1079,26 +962,39 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 async def on_member_join(member):
     if not member.bot:
         return
+
     guild = member.guild
     await asyncio.sleep(3)
+
     try:
         async for entry in guild.audit_logs(limit=10, action=discord.AuditLogAction.bot_add):
             if not entry.target or entry.target.id != member.id:
                 continue
             inviter = entry.user
-            if not inviter or inviter.id == guild.owner_id or await is_trusted(guild.id, inviter.id):
+            if not inviter:
                 return
-            await log_to_mods(
-                guild,
-                f"⚠️ **Анти-нюк: добавлен бот не из доверенного списка**\n"
-                f"Добавленный бот: {member.mention} (`{member.id}`)\n"
-                f"Добавил: {inviter.mention} (`{inviter.id}`). Проверьте журнал аудита и при необходимости примите решение вручную."
-            )
+            if inviter.id == guild.owner_id or await is_trusted(guild.id, inviter.id):
+                return
+
+            try:
+                await inviter.send("⛔ Добавлять ботов могут только доверенные пользователи!")
+            except discord.Forbidden:
+                pass
+
+            try:
+                await member.ban(reason="Несанкционированное добавление бота")
+            except discord.Forbidden:
+                pass
+
+            try:
+                await guild.ban(inviter, reason="Несанкционированное добавление бота")
+            except discord.Forbidden:
+                pass
+
+            await log_to_mods(guild, f"🚨 Медведь заблокировал добавление бота. Нарушитель: {inviter}.")
             return
     except discord.Forbidden:
         await log_to_mods(guild, "⚠️ Медведю не хватает права View Audit Log.")
-    except Exception:
-        log.exception("Не удалось проверить добавление бота")
 
 
 start_health_server()
