@@ -45,6 +45,9 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 spam_history = defaultdict(lambda: deque())
 chat_history = defaultdict(lambda: deque(maxlen=4))
 nuke_history = defaultdict(lambda: deque())
+quiz_games = {}
+guess_games = {}
+fish_cooldowns = {}
 DB = None
 
 
@@ -142,6 +145,14 @@ async def db_init():
         last_active_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id)
     )""")
+    await DB.execute("""CREATE TABLE IF NOT EXISTS game_profiles (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        coins INTEGER NOT NULL DEFAULT 0,
+        fish_count INTEGER NOT NULL DEFAULT 0,
+        rpg_xp INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
     await DB.commit()
 
 
@@ -223,6 +234,32 @@ async def get_xp_stats(guild_id, user_id):
     ) as cur:
         row = await cur.fetchone()
     return row or (0, 0, 0)
+
+
+async def get_game_profile(guild_id, user_id):
+    await DB.execute(
+        "INSERT OR IGNORE INTO game_profiles (guild_id, user_id) VALUES (?, ?)",
+        (guild_id, user_id)
+    )
+    await DB.commit()
+    async with DB.execute(
+        "SELECT coins, fish_count, rpg_xp FROM game_profiles WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ) as cur:
+        return await cur.fetchone()
+
+
+async def change_game_profile(guild_id, user_id, coins=0, fish_count=0, rpg_xp=0):
+    await DB.execute(
+        """INSERT INTO game_profiles (guild_id, user_id, coins, fish_count, rpg_xp)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(guild_id, user_id) DO UPDATE SET
+             coins=game_profiles.coins + excluded.coins,
+             fish_count=game_profiles.fish_count + excluded.fish_count,
+             rpg_xp=game_profiles.rpg_xp + excluded.rpg_xp""",
+        (guild_id, user_id, coins, fish_count, rpg_xp)
+    )
+    await DB.commit()
 
 
 async def is_trusted(guild_id, user_id):
@@ -926,6 +963,168 @@ async def quote(interaction: discord.Interaction):
     await interaction.response.send_message(f"💬 «{random.choice(phrases)}» — Медведь")
 
 
+
+# -------------------- ФАНОВЫЕ МИНИ-ИГРЫ --------------------
+
+QUIZ_QUESTIONS = [
+    ("Сколько будет 7 × 8?", ["54", "56", "64", "58"], "2"),
+    ("Какая планета известна как Красная планета?", ["Венера", "Марс", "Юпитер", "Меркурий"], "2"),
+    ("Сколько сторон у шестиугольника?", ["5", "6", "7", "8"], "2"),
+    ("Как называется столица Японии?", ["Пекин", "Сеул", "Токио", "Бангкок"], "3"),
+    ("Какой океан самый большой?", ["Атлантический", "Индийский", "Северный Ледовитый", "Тихий"], "4"),
+    ("Какой язык выполняет код в Discord-боте Медведя?", ["Python", "HTML", "CSS", "SQL"], "1"),
+]
+
+
+@bot.tree.command(name="quiz", description="Викторина: ответь на вопрос и получи монеты")
+@app_commands.guild_only()
+@app_commands.describe(answer="Номер ответа (1–4). Без ответа Медведь задаст вопрос.")
+async def quiz(interaction: discord.Interaction, answer: str = None):
+    key = (interaction.guild_id, interaction.user.id)
+    if answer is None:
+        question, options, correct = random.choice(QUIZ_QUESTIONS)
+        quiz_games[key] = (correct, time.monotonic() + 90)
+        choices = "\n".join(f"**{i}.** {option}" for i, option in enumerate(options, 1))
+        return await interaction.response.send_message(
+            f"🧠 **Викторина Медведя**\n{question}\n\n{choices}\n\n"
+            "Ответь командой `/quiz answer:номер`. На размышление — 90 секунд."
+        )
+
+    game = quiz_games.get(key)
+    if not game or time.monotonic() > game[1]:
+        quiz_games.pop(key, None)
+        return await interaction.response.send_message(
+            "Сейчас у тебя нет активного вопроса. Запусти `/quiz` без ответа.",
+            ephemeral=True
+        )
+    quiz_games.pop(key, None)
+    if answer.strip() == game[0]:
+        await change_game_profile(interaction.guild_id, interaction.user.id, coins=5)
+        await interaction.response.send_message("🎉 Верно! Медведь начисляет тебе **5 монет**.")
+    else:
+        await interaction.response.send_message(f"Не угадал. Правильный ответ: **{game[0]}**. Следующий вопрос будет доступен через `/quiz`.")
+
+
+@bot.tree.command(name="guess", description="Угадай число от 1 до 10")
+@app_commands.guild_only()
+@app_commands.describe(number="Твоё предположение (1–10); без числа начнётся новая игра")
+async def guess(interaction: discord.Interaction, number: app_commands.Range[int, 1, 10] = None):
+    key = (interaction.guild_id, interaction.user.id)
+    if number is None or key not in guess_games:
+        guess_games[key] = random.randint(1, 10)
+        return await interaction.response.send_message(
+            "🔢 Я загадал число от **1 до 10**. Сделай попытку командой `/guess number:число`."
+        )
+    secret = guess_games[key]
+    if number == secret:
+        guess_games.pop(key, None)
+        await change_game_profile(interaction.guild_id, interaction.user.id, coins=10)
+        return await interaction.response.send_message("🎯 Угадал! Получай **10 монет**. Сыграем ещё — `/guess`.")
+    hint = "Моё число больше." if number < secret else "Моё число меньше."
+    await interaction.response.send_message(f"❄️ {hint} Попробуй ещё раз командой `/guess number:число`.")
+
+
+@bot.tree.command(name="duel", description="Вызвать участника на дружескую игровую дуэль")
+@app_commands.guild_only()
+@app_commands.describe(opponent="С кем сразиться")
+async def duel(interaction: discord.Interaction, opponent: discord.Member):
+    if opponent.bot or opponent.id == interaction.user.id:
+        return await interaction.response.send_message("Выбери другого участника, не бота и не себя.", ephemeral=True)
+    winner = random.choice([interaction.user, opponent])
+    await change_game_profile(interaction.guild_id, winner.id, coins=8)
+    await interaction.response.send_message(
+        f"⚔️ **Дуэль!** {interaction.user.mention} против {opponent.mention}\n"
+        f"🏆 Победитель: {winner.mention}! Награда — **8 монет**."
+    )
+
+
+@bot.tree.command(name="roulette", description="Безопасная игровая рулетка без ставок")
+@app_commands.guild_only()
+async def roulette(interaction: discord.Interaction):
+    outcomes = [
+        ("🍀 Удача на твоей стороне! Ты нашёл 3 монеты.", 3),
+        ("✨ Отличный бросок судьбы! Ты нашёл 7 монет.", 7),
+        ("🌟 Джекпот удачи! Ты нашёл 12 монет.", 12),
+        ("🌀 Рулетка остановилась на пустом секторе. В этот раз без награды.", 0),
+    ]
+    message, reward = random.choice(outcomes)
+    if reward:
+        await change_game_profile(interaction.guild_id, interaction.user.id, coins=reward)
+    await interaction.response.send_message(f"🎡 {interaction.user.mention}, {message}")
+
+
+@bot.tree.command(name="fish", description="Отправиться на рыбалку")
+@app_commands.guild_only()
+async def fish(interaction: discord.Interaction):
+    key = (interaction.guild_id, interaction.user.id)
+    now = time.monotonic()
+    remaining = 30 - (now - fish_cooldowns.get(key, 0))
+    if remaining > 0:
+        return await interaction.response.send_message(
+            f"🎣 Рыбалка восстановится через **{int(remaining) + 1} сек.**",
+            ephemeral=True
+        )
+    fish_cooldowns[key] = now
+    catches = [
+        ("🐟 Карась", 1, 2),
+        ("🐠 Форель", 1, 4),
+        ("🐡 Редкая рыба-фугу", 1, 8),
+        ("🦈 Неожиданно! Маленькая акула (отпущена)", 0, 0),
+        ("🥾 Старый сапог. История у него интересная, но денег нет.", 0, 0),
+    ]
+    catch, count, reward = random.choice(catches)
+    await change_game_profile(interaction.guild_id, interaction.user.id, coins=reward, fish_count=count)
+    extra = f" Ты получил **{reward} монет**." if reward else ""
+    await interaction.response.send_message(f"🎣 {interaction.user.mention}, улов: **{catch}**.{extra}")
+
+
+@bot.tree.command(name="rpg", description="Текстовое приключение Медведя")
+@app_commands.guild_only()
+@app_commands.choices(action=[
+    app_commands.Choice(name="Начать приключение", value="start"),
+    app_commands.Choice(name="Исследовать мир", value="explore"),
+    app_commands.Choice(name="Мой статус", value="status"),
+])
+async def rpg(interaction: discord.Interaction, action: app_commands.Choice[str]):
+    coins, fish_count, rpg_xp = await get_game_profile(interaction.guild_id, interaction.user.id)
+    if action.value == "start":
+        return await interaction.response.send_message(
+            "📜 **Приключение началось!** Ты оказался у ворот Забытого леса. "
+            "Используй `/rpg action:Исследовать мир`, чтобы отправиться навстречу событиям."
+        )
+    if action.value == "status":
+        level = rpg_xp // 100 + 1
+        return await interaction.response.send_message(
+            f"🧭 **Статус приключенца — {interaction.user.display_name}**\n"
+            f"Уровень RPG: **{level}** · Опыт приключений: **{rpg_xp}**\n"
+            f"Монеты: **{coins}** · Рыб в коллекции: **{fish_count}**"
+        )
+    events = [
+        ("Ты нашёл древний сундук за поваленным деревом.", 15, 6),
+        ("Ты помог торговцу и получил награду.", 20, 10),
+        ("Ты разгадал загадку старого маяка.", 25, 8),
+        ("Ты исследовал тихую пещеру и обнаружил тайник.", 18, 12),
+        ("Ты встретил лесного духа. Он одобрил твою смелость.", 12, 4),
+    ]
+    event, earned_xp, earned_coins = random.choice(events)
+    await change_game_profile(interaction.guild_id, interaction.user.id, coins=earned_coins, rpg_xp=earned_xp)
+    new_level = (rpg_xp + earned_xp) // 100 + 1
+    await interaction.response.send_message(
+        f"🗺️ {event}\nПолучено: **{earned_xp} опыта приключений** и **{earned_coins} монет**.\n"
+        f"Текущий уровень RPG: **{new_level}**."
+    )
+
+
+@bot.tree.command(name="wallet", description="Посмотреть игровые монеты и коллекцию")
+@app_commands.guild_only()
+async def wallet(interaction: discord.Interaction):
+    coins, fish_count, rpg_xp = await get_game_profile(interaction.guild_id, interaction.user.id)
+    await interaction.response.send_message(
+        f"👛 **Игровой профиль {interaction.user.display_name}**\n"
+        f"Монеты: **{coins}** · Рыба в коллекции: **{fish_count}** · Опыт RPG: **{rpg_xp}**"
+    )
+
+
 @bot.tree.command(name="help", description="Показать список команд Медведя (только модерация)")
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -935,7 +1134,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="Защита", value="`/trust` `/untrust` `/trust_list` — доверенный список (добавлять и удалять может только владелец сервера); `/rage` — ярость 1–5, только для доверенных. Анти-спам работает автоматически.", inline=False)
     embed.add_field(name="Блеклист", value="`/blacklist` `/blacklist_remove` `/blacklist_list` — ИИ отвечает на каждое сообщение участника из блеклиста.", inline=False)
     embed.add_field(name="XP и уровни", value="`/rank` — свой уровень и XP; `/top` — топ-10 сервера. +15 XP за 30 минут активности и +15 XP за каждые 150 сообщений.", inline=False)
-    embed.add_field(name="Фан", value="`/dice` `/coin` `/quote`", inline=False)
+    embed.add_field(name="Фановые команды", value="`/dice` `/coin` `/quote` `/quiz` `/guess` `/duel` `/roulette` `/fish` `/rpg` `/wallet`", inline=False)
     embed.add_field(name="Общение", value="Упомяни Медведя и напиши сообщение — он ответит. Характер: холодная уверенность, сухая ирония и интеллект.", inline=False)
     embed.set_footer(text="Для команд модерации нужны соответствующие права Discord.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -981,17 +1180,11 @@ async def on_member_join(member):
             except discord.Forbidden:
                 pass
 
-            try:
-                await member.ban(reason="Несанкционированное добавление бота")
-            except discord.Forbidden:
-                pass
-
-            try:
-                await guild.ban(inviter, reason="Несанкционированное добавление бота")
-            except discord.Forbidden:
-                pass
-
-            await log_to_mods(guild, f"🚨 Медведь заблокировал добавление бота. Нарушитель: {inviter}.")
+            await log_to_mods(
+                guild,
+                f"⚠️ Обнаружено добавление бота пользователем {inviter}. "
+                "Автоматическая блокировка не выполнялась — проверьте журнал аудита."
+            )
             return
     except discord.Forbidden:
         await log_to_mods(guild, "⚠️ Медведю не хватает права View Audit Log.")
