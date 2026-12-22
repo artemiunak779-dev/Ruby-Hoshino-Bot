@@ -512,24 +512,45 @@ async def on_message(message):
     if message.author.bot or not message.guild:
         return
 
-    now = time.monotonic()
-    key = (message.guild.id, message.author.id)
-    history = spam_history[key]
-    history.append(now)
-    while history and now - history[0] > 7:
-        history.popleft()
+    member = message.author
+    # Владельца, модераторов и доверенных участников анти-спам не мутит.
+    if isinstance(member, discord.Member):
+        if member.id == message.guild.owner_id or member.guild_permissions.manage_messages:
+            spam_history[(message.guild.id, member.id)].clear()
+        elif await is_trusted(message.guild.id, member.id):
+            spam_history[(message.guild.id, member.id)].clear()
+        else:
+            now = time.monotonic()
+            key = (message.guild.id, member.id)
+            history = spam_history[key]
+            history.append(now)
+            while history and now - history[0] > 5:
+                history.popleft()
 
-    if len(history) >= 6:
-        history.clear()
-        member = message.author
-        if isinstance(member, discord.Member) and message.guild.me and message.guild.me.guild_permissions.moderate_members:
-            try:
-                await member.timeout(timedelta(minutes=10), reason="Медведь: анти-спам")
-                await log_to_mods(message.guild, f"🛡️ Анти-спам: {member.mention} получил мут на 10 минут.")
-                await message.channel.send(f"{member.mention}, небольшая пауза. Медведь заметил спам.")
-            except discord.HTTPException:
-                pass
-        return
+            if len(history) >= 10:
+                history.clear()
+                if message.guild.me and message.guild.me.guild_permissions.moderate_members:
+                    try:
+                        await member.timeout(
+                            timedelta(minutes=10),
+                            reason="Медведь: 10 сообщений за 5 секунд"
+                        )
+                        await log_to_mods(
+                            message.guild,
+                            f"🛡️ Анти-спам: {member.mention} получил тайм-аут на 10 минут "
+                            "за 10 сообщений за 5 секунд."
+                        )
+                        await message.channel.send(
+                            f"{member.mention}, тайм-аут на 10 минут: Медведь обнаружил спам."
+                        )
+                    except discord.Forbidden:
+                        await log_to_mods(
+                            message.guild,
+                            f"⚠️ Не удалось выдать тайм-аут {member.mention}: проверь права и иерархию ролей Медведя."
+                        )
+                    except discord.HTTPException:
+                        log.exception("Не удалось применить анти-спам тайм-аут")
+                return
 
     # XP начисляется за обычные сообщения после проверки анти-спама.
     try:
